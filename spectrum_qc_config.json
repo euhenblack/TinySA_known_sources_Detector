@@ -1,0 +1,244 @@
+{
+  "language": "uk",
+  "passes": 3,
+  "lna_enabled": true,
+  "sweep_interval_ms": 1400,
+  "csv": {
+    "enabled": true,
+    "directory_path": "./scans/{date}",
+    "filename_pattern": "tinysa_qc_{date}_{session}.csv",
+    "flush_interval_ms": 1500,
+    "batch_size": 25,
+    "max_rows_per_file": 50000,
+    "include_metadata_header": true,
+    "auto_write_anomalies_flag": true
+  },
+  "noise": {
+    "mode": "calibrated",
+    "adaptive_percentile": 30,
+    "manual_base_noise_dbm": -104,
+    "calibration_sweeps": 10,
+    "noise_margin_offset_db": 0,
+    "calibrated_baselines": {
+      "vhf-air": -106.8
+    }
+  },
+  "profiles": [
+    {
+      "id": "vhf-air",
+      "name": "VHF Air/Radio (110-137)",
+      "enabled": false,
+      "start_mhz": 110,
+      "stop_mhz": 137,
+      "pts": 900,
+      "rbw_khz": 25,
+      "cat": "VHF_AIR",
+      "snr_thresh_db": 10,
+      "qc": {
+        "min_peak_dbm": -115,
+        "max_peak_dbm": -55,
+        "min_bw_khz": 5,
+        "max_bw_khz": 100,
+        "max_snr_db": 45
+      }
+    },
+    {
+      "id": "vhf-radio",
+      "name": "VHF Radio (137-150)",
+      "enabled": false,
+      "start_mhz": 137,
+      "stop_mhz": 150,
+      "pts": 650,
+      "rbw_khz": 15,
+      "cat": "VHF_RADIO",
+      "snr_thresh_db": 10,
+      "qc": {
+        "min_peak_dbm": -115,
+        "max_peak_dbm": -52,
+        "min_bw_khz": 5,
+        "max_bw_khz": 100,
+        "max_snr_db": 48
+      }
+    },
+    {
+      "id": "uhf-radio",
+      "name": "UHF Radio (430-470)",
+      "enabled": false,
+      "start_mhz": 430,
+      "stop_mhz": 470,
+      "pts": 600,
+      "rbw_khz": 25,
+      "cat": "UHF_RADIO",
+      "snr_thresh_db": 10,
+      "qc": {
+        "min_peak_dbm": -115,
+        "max_peak_dbm": -50,
+        "min_bw_khz": 8,
+        "max_bw_khz": 120,
+        "max_snr_db": 48
+      }
+    },
+    {
+      "id": "lte-b20-ul",
+      "name": "LTE B20 UL (Phone 800)",
+      "enabled": false,
+      "start_mhz": 832,
+      "stop_mhz": 862,
+      "pts": 200,
+      "rbw_khz": 300,
+      "cat": "CELL_UL",
+      "snr_thresh_db": 10,
+      "qc": {
+        "min_peak_dbm": -110,
+        "max_peak_dbm": -48,
+        "min_bw_khz": 100,
+        "max_bw_khz": 12000,
+        "max_snr_db": 50
+      }
+    },
+    {
+      "id": "gsm-b8-ul",
+      "name": "GSM/LTE B8 UL (Phone 900)",
+      "enabled": false,
+      "start_mhz": 880,
+      "stop_mhz": 915,
+      "pts": 250,
+      "rbw_khz": 200,
+      "cat": "CELL_UL",
+      "snr_thresh_db": 10,
+      "qc": {
+        "min_peak_dbm": -110,
+        "max_peak_dbm": -48,
+        "min_bw_khz": 100,
+        "max_bw_khz": 10000,
+        "max_snr_db": 50
+      }
+    },
+    {
+      "id": "gsm-b8-dl",
+      "name": "GSM/LTE B8 DL (Tower 900)",
+      "enabled": false,
+      "start_mhz": 925,
+      "stop_mhz": 960,
+      "pts": 250,
+      "rbw_khz": 200,
+      "cat": "CELL_DL",
+      "snr_thresh_db": 10,
+      "qc": {
+        "min_peak_dbm": -105,
+        "max_peak_dbm": -38,
+        "min_bw_khz": 100,
+        "max_bw_khz": 15000,
+        "max_snr_db": 58
+      }
+    },
+    {
+      "id": "lte-b3-ul",
+      "name": "LTE B3 UL (Phone 1800)",
+      "enabled": false,
+      "start_mhz": 1710,
+      "stop_mhz": 1785,
+      "pts": 300,
+      "rbw_khz": 600,
+      "cat": "CELL_UL",
+      "snr_thresh_db": 10,
+      "qc": {
+        "min_peak_dbm": -110,
+        "max_peak_dbm": -50,
+        "min_bw_khz": 150,
+        "max_bw_khz": 22000,
+        "max_snr_db": 50
+      }
+    },
+    {
+      "id": "lte-b3-dl",
+      "name": "LTE B3 DL (Tower 1800)",
+      "enabled": false,
+      "start_mhz": 1805,
+      "stop_mhz": 1880,
+      "pts": 300,
+      "rbw_khz": 600,
+      "cat": "CELL_DL",
+      "snr_thresh_db": 10,
+      "qc": {
+        "min_peak_dbm": -105,
+        "max_peak_dbm": -38,
+        "min_bw_khz": 150,
+        "max_bw_khz": 25000,
+        "max_snr_db": 58
+      }
+    },
+    {
+      "id": "lte-b1-ul",
+      "name": "LTE B1 UL (Phone 2100)",
+      "enabled": false,
+      "start_mhz": 1920,
+      "stop_mhz": 1980,
+      "pts": 250,
+      "rbw_khz": 600,
+      "cat": "CELL_UL",
+      "snr_thresh_db": 10,
+      "qc": {
+        "min_peak_dbm": -110,
+        "max_peak_dbm": -50,
+        "min_bw_khz": 150,
+        "max_bw_khz": 20000,
+        "max_snr_db": 50
+      }
+    },
+    {
+      "id": "lte-b7-ul",
+      "name": "LTE B7 UL (Phone 2600)",
+      "enabled": false,
+      "start_mhz": 2500,
+      "stop_mhz": 2570,
+      "pts": 250,
+      "rbw_khz": 600,
+      "cat": "CELL_UL",
+      "snr_thresh_db": 10,
+      "qc": {
+        "min_peak_dbm": -110,
+        "max_peak_dbm": -50,
+        "min_bw_khz": 150,
+        "max_bw_khz": 22000,
+        "max_snr_db": 50
+      }
+    },
+    {
+      "id": "wifi-24",
+      "name": "Wi-Fi 2.4 GHz",
+      "enabled": false,
+      "start_mhz": 2400,
+      "stop_mhz": 2484,
+      "pts": 200,
+      "rbw_khz": 600,
+      "cat": "WIFI_24",
+      "snr_thresh_db": 10,
+      "qc": {
+        "min_peak_dbm": -108,
+        "max_peak_dbm": -42,
+        "min_bw_khz": 400,
+        "max_bw_khz": 26000,
+        "max_snr_db": 55
+      }
+    },
+    {
+      "id": "wifi-5",
+      "name": "Wi-Fi 5 GHz (Low-Mid)",
+      "enabled": false,
+      "start_mhz": 5150,
+      "stop_mhz": 5850,
+      "pts": 450,
+      "rbw_khz": 600,
+      "cat": "WIFI_5",
+      "snr_thresh_db": 10,
+      "qc": {
+        "min_peak_dbm": -108,
+        "max_peak_dbm": -45,
+        "min_bw_khz": 1000,
+        "max_bw_khz": 45000,
+        "max_snr_db": 52
+      }
+    }
+  ]
+}
