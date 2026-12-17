@@ -3,6 +3,10 @@
   "passes": 3,
   "lna_enabled": true,
   "sweep_interval_ms": 1400,
+  "peak_hold_enabled": true,
+  "debounce_sec": 8.0,
+  "hysteresis_db": 3.0,
+  "reference_masks": {},
   "csv": {
     "enabled": true,
     "directory_path": "./scans/{date}",
@@ -81,7 +85,7 @@
     {
       "id": "lte-b20-ul",
       "name": "LTE B20 UL (Phone 800)",
-      "enabled": false,
+      "enabled": true,
       "start_mhz": 832,
       "stop_mhz": 862,
       "pts": 200,
@@ -99,7 +103,7 @@
     {
       "id": "gsm-b8-ul",
       "name": "GSM/LTE B8 UL (Phone 900)",
-      "enabled": false,
+      "enabled": true,
       "start_mhz": 880,
       "stop_mhz": 915,
       "pts": 250,

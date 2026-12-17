@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 from datetime import datetime
 import json
+import math
 from pathlib import Path
 import platform
 import sys
@@ -12,6 +13,7 @@ import time
 import traceback
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import numpy as np
 from PyQt5.QtCore import QByteArray, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import (
     QBrush,
@@ -19,6 +21,7 @@ from PyQt5.QtGui import (
     QFont,
     QFontDatabase,
     QFontMetrics,
+    QImage,
     QKeySequence,
     QPainter,
     QPainterPath,
@@ -31,6 +34,7 @@ from PyQt5.QtWidgets import (
     QDialog,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -58,6 +62,7 @@ from config_models import (
     AsyncCsvConfig,
     BandProfile,
     QcLimits,
+    interpolate_mask_limit,
     load_config,
     save_config,
     validate_band_profile,
@@ -66,7 +71,12 @@ from config_models import (
 from csv_writer import AsyncCsvWriter
 from exporters import export_anomalies_csv, export_anomalies_excel, export_anomalies_pdf
 from help_dialog import HelpDialog
-from scanner_worker import BaseNoiseCalibrationWorker, TinySAScannerWorker, find_tinysa_port
+from scanner_worker import (
+    BaseNoiseCalibrationWorker,
+    MaskRecordingWorker,
+    TinySAScannerWorker,
+    find_tinysa_port,
+)
 from translations import SUPPORTED_LANGUAGES, format_alerts, tr
 
 CONFIG_PATH = Path("spectrum_qc_config.json")
@@ -436,10 +446,228 @@ class BandRowWidget(QWidget):
         self.switch.setToolTip(tr(self._lang, "tip_band_switch", name=profile.name))
 
 
+def _build_thermal_lut() -> np.ndarray:
+    """Builds a 256x3 uint8 thermal RGB colormap matching the SpectrumQC waterfall palette."""
+    stops = [
+        (0.00, (5, 8, 17)),
+        (0.18, (12, 24, 68)),
+        (0.36, (14, 78, 146)),
+        (0.54, (6, 182, 212)),
+        (0.70, (34, 197, 94)),
+        (0.83, (250, 204, 21)),
+        (0.93, (249, 115, 22)),
+        (1.00, (239, 68, 68)),
+    ]
+    lut = np.zeros((256, 3), dtype=np.uint8)
+    for i in range(256):
+        t = i / 255.0
+        s0, s1 = stops[0], stops[-1]
+        for k in range(len(stops) - 1):
+            if stops[k][0] <= t <= stops[k + 1][0]:
+                s0, s1 = stops[k], stops[k + 1]
+                break
+        f = 0.0 if s1[0] == s0[0] else (t - s0[0]) / (s1[0] - s0[0])
+        for c in range(3):
+            lut[i, c] = int(round(s0[1][c] + (s1[1][c] - s0[1][c]) * f))
+    return lut
+
+
+_WF_LUT = _build_thermal_lut()
+
+
+class WaterfallWidget(QWidget):
+    """High-speed thermal spectrogram synchronized 1:1 with SpectrumCanvas X-axis & zoom range."""
+
+    MAX_ROWS = 100
+
+    def __init__(self, lang: str = "uk", parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setMinimumHeight(110)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setMouseTracking(True)
+        self._lang = lang
+        self._band_id: str = ""
+        self._default_range: Optional[Tuple[float, float]] = None
+        self._view_range: Optional[Tuple[float, float]] = None
+        self._snapshot_freq: Optional[float] = None
+        self._rows_by_band: Dict[str, List[Tuple[np.ndarray, np.ndarray]]] = {}
+        self._hover_pos: Optional[QPoint] = None
+        self._y_min_dbm: float = -120.0
+        self._y_max_dbm: float = -20.0
+        self._cache_version: int = 0
+        self._cached_key: Optional[Tuple[Any, ...]] = None
+        self._cached_qimg: Optional[QImage] = None
+
+    def set_y_range(self, min_dbm: float, max_dbm: float) -> None:
+        if max_dbm > min_dbm and (min_dbm != self._y_min_dbm or max_dbm != self._y_max_dbm):
+            self._y_min_dbm = float(min_dbm)
+            self._y_max_dbm = float(max_dbm)
+            self._cache_version += 1
+            self.update()
+
+    def set_language(self, lang: str) -> None:
+        self._lang = lang
+        self.update()
+
+    def set_band(self, band_id: str, default_range: Optional[Tuple[float, float]] = None) -> None:
+        if band_id != self._band_id:
+            self._band_id = band_id
+            self._view_range = None
+            self._cache_version += 1
+        if default_range is not None:
+            self._default_range = default_range
+        self.update()
+
+    def set_view_range(self, vmin: float, vmax: float) -> None:
+        if vmax > vmin:
+            self._view_range = (vmin, vmax)
+        else:
+            self._view_range = None
+        self._cache_version += 1
+        self.update()
+
+    def set_snapshot_freq(self, freq_mhz: Optional[float]) -> None:
+        self._snapshot_freq = freq_mhz
+        self.update()
+
+    def push_row(self, band_id: str, freqs_mhz: List[float], power_dbm: List[float]) -> None:
+        if not band_id or len(freqs_mhz) < 2 or len(freqs_mhz) != len(power_dbm):
+            return
+        rows = self._rows_by_band.setdefault(band_id, [])
+        rows.insert(0, (np.asarray(freqs_mhz, dtype=np.float32), np.asarray(power_dbm, dtype=np.float32)))
+        if len(rows) > self.MAX_ROWS:
+            del rows[self.MAX_ROWS :]
+        if band_id == self._band_id:
+            self._cache_version += 1
+            self.update()
+
+    def clear_band(self, band_id: str) -> None:
+        self._rows_by_band.pop(band_id, None)
+        if band_id == self._band_id:
+            self._cache_version += 1
+            self.update()
+
+    def row_count(self, band_id: str) -> int:
+        return len(self._rows_by_band.get(band_id, []))
+
+    def _plot_rect(self) -> QRect:
+        # Matches SpectrumCanvas horizontal margins (66 left, 20 right) for exact vertical alignment
+        ml, mr, mt, mb = 66, 20, 6, 8
+        return QRect(ml, mt, max(10, self.width() - ml - mr), max(10, self.height() - mt - mb))
+
+    def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
+        self._hover_pos = event.pos()
+        self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # type: ignore[override]
+        self._hover_pos = None
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        painter = QPainter(self)
+        try:
+            painter.fillRect(self.rect(), QColor("#0B0E17"))
+            rect = self._plot_rect()
+            plot_w, plot_h = rect.width(), rect.height()
+            painter.fillRect(rect, QColor("#050811"))
+
+            # Thermal color legend bar on the left margin
+            bar_x, bar_w = 24, 10
+            bar_h = max(20, plot_h - 4)
+            bar_top = rect.top() + 2
+            grad_idx = np.linspace(255, 0, bar_h).astype(np.int32)
+            grad_rgb = np.repeat(_WF_LUT[grad_idx][:, None, :], bar_w, axis=1).copy()
+            grad_img = QImage(grad_rgb.data, bar_w, bar_h, bar_w * 3, QImage.Format_RGB888)
+            painter.drawImage(QRect(bar_x, bar_top, bar_w, bar_h), grad_img)
+            painter.setPen(QColor("#64748B"))
+            painter.setFont(_sys_font(7.0, mono=True))
+            painter.drawText(QRect(0, bar_top, 22, 12), Qt.AlignRight | Qt.AlignTop, f"{int(round(self._y_max_dbm))}")
+            painter.drawText(
+                QRect(0, bar_top + bar_h - 12, 22, 12),
+                Qt.AlignRight | Qt.AlignBottom,
+                f"{int(round(self._y_min_dbm))}",
+            )
+
+            rows = self._rows_by_band.get(self._band_id, [])
+            if not rows:
+                painter.setPen(QColor("#64748B"))
+                painter.setFont(_sys_font(9.0))
+                painter.drawText(rect, Qt.AlignCenter, tr(self._lang, "wf_placeholder"))
+                painter.setPen(QPen(QColor("#1E293B"), 1))
+                painter.drawRect(rect)
+                return
+
+            f0 = float(rows[0][0][0])
+            f1 = float(rows[0][0][-1])
+            if self._view_range is not None and self._view_range[1] > self._view_range[0]:
+                vmin, vmax = self._view_range
+            elif self._default_range is not None and self._default_range[1] > self._default_range[0]:
+                vmin, vmax = self._default_range
+            else:
+                vmin, vmax = f0, f1
+
+            n_rows = len(rows)
+            cache_key = (self._band_id, self._cache_version, plot_w, plot_h, round(vmin, 4), round(vmax, 4), self._y_min_dbm, self._y_max_dbm)
+            if self._cached_key != cache_key or self._cached_qimg is None:
+                x_freqs = np.linspace(vmin, vmax, plot_w, dtype=np.float32)
+                row_colors = np.zeros((n_rows, plot_w, 3), dtype=np.uint8)
+                y_span = max(1.0, self._y_max_dbm - self._y_min_dbm)
+                for r_idx, (rf, rp) in enumerate(rows):
+                    interp_pwr = np.interp(x_freqs, rf, rp, left=rp[0], right=rp[-1])
+                    norm = np.clip((interp_pwr - self._y_min_dbm) / y_span, 0.0, 1.0)
+                    lut_idx = (norm * 255.0).astype(np.int32)
+                    row_colors[r_idx] = _WF_LUT[lut_idx]
+
+                # Map rows top-to-bottom across the viewport proportional to MAX_ROWS
+                img_buf = np.full((plot_h, plot_w, 3), (5, 8, 17), dtype=np.uint8)
+                used_h = max(1, min(plot_h, int(round(plot_h * (n_rows / float(self.MAX_ROWS))))))
+                src_y = np.clip((np.arange(used_h) * n_rows) // used_h, 0, n_rows - 1)
+                img_buf[:used_h] = row_colors[src_y]
+
+                self._cached_qimg = QImage(img_buf.data, plot_w, plot_h, plot_w * 3, QImage.Format_RGB888).copy()
+                self._cached_key = cache_key
+
+            painter.drawImage(rect, self._cached_qimg)
+
+            # Vivid magenta vertical marker if Anomaly Snapshot is active
+            if self._snapshot_freq is not None and vmin <= self._snapshot_freq <= vmax:
+                sx = rect.left() + int(plot_w * ((self._snapshot_freq - vmin) / max(1e-9, vmax - vmin)))
+                painter.setPen(QPen(QColor("#E879F9"), 1.5, Qt.DashLine))
+                painter.drawLine(sx, rect.top(), sx, rect.bottom())
+
+            # Hover vertical cursor + frequency readout
+            if self._hover_pos is not None and rect.contains(self._hover_pos):
+                hx = self._hover_pos.x()
+                hf = vmin + ((hx - rect.left()) / max(1, plot_w)) * (vmax - vmin)
+                painter.setPen(QPen(QColor(226, 232, 240, 140), 1, Qt.DotLine))
+                painter.drawLine(hx, rect.top(), hx, rect.bottom())
+                txt = f"{hf:.3f} MHz"
+                fnt = _sys_font(8.0, mono=True)
+                painter.setFont(fnt)
+                bw = QFontMetrics(fnt).horizontalAdvance(txt) + 10
+                bx = hx + 8 if hx + 8 + bw < rect.right() else max(rect.left() + 4, hx - bw - 8)
+                by = rect.top() + 6
+                painter.fillRect(QRect(bx, by, bw, 18), QColor(15, 23, 42, 225))
+                painter.setPen(QPen(QColor("#334155"), 1))
+                painter.drawRect(QRect(bx, by, bw, 18))
+                painter.setPen(QColor("#67E8F9"))
+                painter.drawText(QRect(bx, by, bw, 18), Qt.AlignCenter, txt)
+
+            painter.setPen(QPen(QColor("#1E293B"), 1))
+            painter.drawRect(rect)
+        except Exception:
+            report_exception(*sys.exc_info(), context=tr(self._lang, "err_paint_ctx"))
+        finally:
+            painter.end()
+
+
 class SpectrumCanvas(QWidget):
-    """Interactive native QPainter RF spectrum viewer with X/Y axes, drag/wheel zoom, pan, crosshair, and Esc reset."""
+    """Interactive native QPainter RF spectrum viewer with Peak Hold, Background Mask, Anomaly Snapshot, zoom, pan & Esc reset."""
 
     zoom_changed = pyqtSignal(bool, float, float, float)
+    snapshot_dismiss_requested = pyqtSignal()
 
     def __init__(self, lang: str = "uk") -> None:
         super().__init__()
@@ -451,6 +679,8 @@ class SpectrumCanvas(QWidget):
 
         self._lang = lang
         self._trace: Optional[Dict[str, Any]] = None
+        self._peak_hold_enabled: bool = True
+        self._snapshot: Optional[Dict[str, Any]] = None
         self._placeholder_text = tr(lang, "canvas_placeholder")
         self._band_id: str = ""
         self._default_range: Optional[Tuple[float, float]] = None
@@ -471,6 +701,47 @@ class SpectrumCanvas(QWidget):
         self._pan_orig_max: float = 0.0
 
         self._hover_pos: Optional[QPoint] = None
+        self._y_min_dbm: float = -120.0
+        self._y_max_dbm: float = -20.0
+
+    def set_y_range(self, min_dbm: float, max_dbm: float) -> None:
+        if max_dbm > min_dbm and (min_dbm != self._y_min_dbm or max_dbm != self._y_max_dbm):
+            self._y_min_dbm = float(min_dbm)
+            self._y_max_dbm = float(max_dbm)
+            self.update()
+
+    def _y_grid_ticks(self) -> List[int]:
+        y_min, y_max = self._y_min_dbm, self._y_max_dbm
+        span = max(1.0, y_max - y_min)
+        step = 5 if span <= 35 else (10 if span <= 75 else 20)
+        top_tick = int(math.floor(y_max / step) * step)
+        ticks: List[int] = []
+        d = top_tick
+        while d >= y_min - 1e-6:
+            ticks.append(d)
+            d -= step
+        if not ticks or ticks[0] < y_max - step * 0.25:
+            ticks.insert(0, int(round(y_max)))
+        if ticks[-1] > y_min + step * 0.25:
+            ticks.append(int(round(y_min)))
+        return ticks
+
+    def set_peak_hold_enabled(self, enabled: bool) -> None:
+        self._peak_hold_enabled = enabled
+        self.update()
+
+    def set_snapshot(self, snapshot: Optional[Dict[str, Any]]) -> None:
+        self._snapshot = snapshot
+        if snapshot and self._trace is None and snapshot.get("freqs_mhz"):
+            freqs = snapshot["freqs_mhz"]
+            f0, f1 = float(freqs[0]), float(freqs[-1])
+            self._full_min_mhz = f0
+            self._full_max_mhz = f1
+            self._view_min_mhz = f0
+            self._view_max_mhz = f1
+            self._zoom_active = False
+            self._emit_zoom_state()
+        self.update()
 
     def _plot_margins(self) -> Tuple[int, int, int, int]:
         return 66, 20, 30, 50
@@ -731,7 +1002,10 @@ class SpectrumCanvas(QWidget):
     def keyPressEvent(self, event) -> None:  # type: ignore[override]
         key = event.key()
         if key == Qt.Key_Escape:
-            self.reset_zoom()
+            if self._zoom_active:
+                self.reset_zoom()
+            elif self._snapshot is not None:
+                self.snapshot_dismiss_requested.emit()
             event.accept()
             return
         if key in (Qt.Key_Plus, Qt.Key_Equal):
@@ -783,13 +1057,15 @@ class SpectrumCanvas(QWidget):
             axis_font = _sys_font(8.0, mono=True)
             legend_font = _sys_font(8.0, QFont.DemiBold)
 
-            # Horizontal grid + Y-axis labels
+            # Horizontal grid + dynamic Y-axis labels
+            y_min, y_max = self._y_min_dbm, self._y_max_dbm
+            y_span = max(1.0, y_max - y_min)
             painter.setFont(axis_font)
-            for i in range(6):
-                y = mt + int(plot_h * i / 5)
+            for dbm_val in self._y_grid_ticks():
+                norm_tick = max(0.0, min(1.0, (dbm_val - y_min) / y_span))
+                y = int(round(mt + plot_h * (1.0 - norm_tick)))
                 painter.setPen(QPen(QColor("#172033"), 1))
                 painter.drawLine(ml, y, ml + plot_w, y)
-                dbm_val = -20 - i * 20
                 painter.setPen(QColor("#64748B"))
                 painter.drawText(QRect(16, y - 7, ml - 22, 14), Qt.AlignRight | Qt.AlignVCenter, f"{dbm_val}")
 
@@ -838,75 +1114,114 @@ class SpectrumCanvas(QWidget):
                 tr(self._lang, "canvas_x_legend"),
             )
 
-            if not self._trace or vmin is None or vmax is None or fmin is None or fmax is None:
+            active_snap = (
+                self._snapshot
+                if (self._snapshot is not None and self._snapshot.get("band_id") == self._band_id)
+                else None
+            )
+            if (not self._trace and not active_snap) or vmin is None or vmax is None or fmin is None or fmax is None:
                 painter.setFont(_sys_font(10.0))
                 painter.setPen(QColor("#94A3B8"))
                 painter.drawText(rect, Qt.AlignCenter, self._placeholder_text)
                 return
 
-            freqs = self._trace["freqs_mhz"]
-            power = self._trace["power_dbm"]
-            qc_max = float(self._trace["qc_max_peak_dbm"])
+            freqs = self._trace["freqs_mhz"] if self._trace else active_snap["freqs_mhz"]
+            power = self._trace["power_dbm"] if self._trace else active_snap["power_dbm"]
+            qc_max = float(self._trace["qc_max_peak_dbm"]) if self._trace else -55.0
 
             def map_y(dbm: float) -> float:
-                clamped = max(-120.0, min(-20.0, dbm))
-                norm = (clamped - (-120.0)) / 100.0
+                clamped = max(y_min, min(y_max, dbm))
+                norm = (clamped - y_min) / y_span
                 return mt + plot_h * (1.0 - norm)
 
-            # Clip trace, thresholds, markers, and selection inside plot_rect
-            painter.save()
-            painter.setClipRect(rect)
-
-            # QC Max Peak Threshold Line (Red dashed)
-            qc_y = map_y(qc_max)
-            painter.setPen(QPen(QColor("#EF4444"), 1.2, Qt.DashLine))
-            painter.drawLine(ml, int(qc_y), ml + plot_w, int(qc_y))
-            painter.setFont(axis_font)
-            painter.drawText(ml + 6, max(mt + 12, int(qc_y) - 5), tr(self._lang, "canvas_qc_max", val=qc_max))
-
-            # Noise Floor line (Emerald dotted)
-            nf = self._trace.get("noise_floor_dbm")
-            if nf is not None:
-                nf_y = map_y(float(nf))
-                painter.setPen(QPen(QColor("#34D399"), 1.2, Qt.DotLine))
-                painter.drawLine(ml, int(nf_y), ml + plot_w, int(nf_y))
-                painter.drawText(
-                    ml + 6,
-                    min(mt + plot_h - 6, int(nf_y) + 13),
-                    tr(self._lang, "canvas_base_noise", val=float(nf)),
-                )
-
-            # Trace polyline mapped by true frequency in [vmin, vmax]
-            n = len(power)
-            if n > 1:
+            def draw_polyline(f_arr: List[float], p_arr: List[float], pen: QPen) -> None:
+                ln = min(len(f_arr), len(p_arr))
+                if ln <= 1:
+                    return
                 path = QPainterPath()
                 started = False
-                for i in range(n):
-                    f_val = float(freqs[i])
-                    if f_val < vmin and i + 1 < n and float(freqs[i + 1]) < vmin:
+                for i in range(ln):
+                    f_val = float(f_arr[i])
+                    if f_val < vmin and i + 1 < ln and float(f_arr[i + 1]) < vmin:
                         continue
-                    if f_val > vmax and i > 0 and float(freqs[i - 1]) > vmax:
+                    if f_val > vmax and i > 0 and float(f_arr[i - 1]) > vmax:
                         break
                     px = self._freq_to_x(f_val, vmin, vmax, rect)
-                    py = map_y(float(power[i]))
+                    py = map_y(float(p_arr[i]))
                     if not started:
                         path.moveTo(px, py)
                         started = True
                     else:
                         path.lineTo(px, py)
-                painter.setPen(QPen(QColor("#06B6D4"), 1.6))
+                painter.setPen(pen)
                 painter.setBrush(Qt.NoBrush)
                 painter.drawPath(path)
 
-            # Highlight anomalies in red
-            for hit in self._trace.get("hits", []):
-                hf = float(hit["freq_mhz"])
-                if hit["is_anomaly"] and vmin <= hf <= vmax:
-                    ax = self._freq_to_x(hf, vmin, vmax, rect)
-                    ay = map_y(float(hit["peak_dbm"]))
-                    painter.setPen(QPen(QColor("#EF4444"), 2.0))
-                    painter.setBrush(QBrush(QColor(239, 68, 68, 55)))
-                    painter.drawEllipse(QRectF(ax - 5, ay - 5, 10, 10))
+            # Clip trace, thresholds, markers, and selection inside plot_rect
+            painter.save()
+            painter.setClipRect(rect)
+
+            if self._trace:
+                # Background Mask (Emerald dashed) OR flat QC Max Peak Threshold Line (Red dashed)
+                mask_limit = self._trace.get("mask_limit_dbm")
+                if mask_limit and len(mask_limit) == len(freqs) and all(v is not None for v in mask_limit):
+                    draw_polyline(freqs, mask_limit, QPen(QColor("#4ADE80"), 1.4, Qt.DashLine))
+                    painter.setFont(axis_font)
+                    painter.setPen(QColor("#4ADE80"))
+                    margin_v = float(self._trace.get("mask_margin_db", 10.0))
+                    painter.drawText(ml + 6, mt + 14, tr(self._lang, "canvas_mask_limit", margin=margin_v))
+                else:
+                    qc_y = map_y(qc_max)
+                    painter.setPen(QPen(QColor("#EF4444"), 1.2, Qt.DashLine))
+                    painter.drawLine(ml, int(qc_y), ml + plot_w, int(qc_y))
+                    painter.setFont(axis_font)
+                    painter.drawText(ml + 6, max(mt + 12, int(qc_y) - 5), tr(self._lang, "canvas_qc_max", val=qc_max))
+
+                # Noise Floor line (Emerald dotted)
+                nf = self._trace.get("noise_floor_dbm")
+                if nf is not None:
+                    nf_y = map_y(float(nf))
+                    painter.setPen(QPen(QColor("#34D399"), 1.2, Qt.DotLine))
+                    painter.drawLine(ml, int(nf_y), ml + plot_w, int(nf_y))
+                    painter.drawText(
+                        ml + 6,
+                        min(mt + plot_h - 6, int(nf_y) + 13),
+                        tr(self._lang, "canvas_base_noise", val=float(nf)),
+                    )
+
+                # Peak Hold + Decay envelope (Amber)
+                pk_arr = self._trace.get("peak_hold_dbm")
+                if self._peak_hold_enabled and pk_arr and len(pk_arr) == len(freqs):
+                    draw_polyline(freqs, pk_arr, QPen(QColor(245, 158, 11, 225), 1.3))
+
+                # Live trace polyline (Cyan)
+                draw_polyline(freqs, power, QPen(QColor("#06B6D4"), 1.6))
+
+                # Highlight live anomalies in red
+                for hit in self._trace.get("hits", []):
+                    hf = float(hit["freq_mhz"])
+                    if hit["is_anomaly"] and vmin <= hf <= vmax:
+                        ax = self._freq_to_x(hf, vmin, vmax, rect)
+                        ay = map_y(float(hit["peak_dbm"]))
+                        painter.setPen(QPen(QColor("#EF4444"), 2.0))
+                        painter.setBrush(QBrush(QColor(239, 68, 68, 55)))
+                        painter.drawEllipse(QRectF(ax - 5, ay - 5, 10, 10))
+
+            # Anomaly Snapshot trace overlay (Vivid Magenta — distinct from live cyan/amber/emerald/red)
+            if active_snap and active_snap.get("freqs_mhz") and active_snap.get("power_dbm"):
+                draw_polyline(active_snap["freqs_mhz"], active_snap["power_dbm"], QPen(QColor("#E879F9"), 2.0))
+                sf = float(active_snap.get("freq_mhz", 0.0))
+                sp = float(active_snap.get("peak_dbm", -100.0))
+                if vmin <= sf <= vmax:
+                    sx = self._freq_to_x(sf, vmin, vmax, rect)
+                    sy = map_y(sp)
+                    painter.setPen(QPen(QColor("#E879F9"), 1.4, Qt.DashLine))
+                    painter.drawLine(int(sx), mt, int(sx), mt + plot_h)
+                    painter.setPen(QPen(QColor("#F0ABFC"), 2.0))
+                    painter.setBrush(QBrush(QColor(232, 121, 249, 75)))
+                    painter.drawEllipse(QRectF(sx - 6, sy - 6, 12, 12))
+
+            n = len(power)
 
             # Drag-selection rubber band overlay
             if self._dragging_zoom and abs(self._drag_curr_x - self._drag_start_x) >= 3:
@@ -969,7 +1284,8 @@ class SpectrumCanvas(QWidget):
             # Top header strip inside canvas (Band title left + zoom/interaction hint right)
             painter.setFont(_sys_font(9.0, QFont.DemiBold))
             painter.setPen(QColor("#E2E8F0"))
-            title_str = f"{self._trace['band_name']}  ({vmin:.2f} – {vmax:.2f} MHz)"
+            b_title = self._trace["band_name"] if self._trace else (active_snap.get("band_name", "") if active_snap else "")
+            title_str = f"{b_title}  ({vmin:.2f} – {vmax:.2f} MHz)"
             painter.drawText(QRect(ml, 4, plot_w // 2 + 40, 22), Qt.AlignVCenter | Qt.AlignLeft, title_str)
 
             full_span = max(1e-6, fmax - fmin)
@@ -1005,9 +1321,14 @@ class MainWindow(QMainWindow):
         self._csv_writer = AsyncCsvWriter(self._config.csv, self._session_id)
         self._worker: Optional[TinySAScannerWorker] = None
         self._cal_worker: Optional[BaseNoiseCalibrationWorker] = None
+        self._mask_worker: Optional[MaskRecordingWorker] = None
         self._all_signals: List[Dict[str, Any]] = []
         self._anomalies: List[Dict[str, Any]] = []
+        self._filtered_anomalies: List[Dict[str, Any]] = []
         self._traces_by_band: Dict[str, Dict[str, Any]] = {}
+        self._peak_hold_by_band: Dict[str, List[float]] = {}
+        self._adaptive_y_by_band: Dict[str, Tuple[float, float]] = {}
+        self._active_snapshot: Optional[Dict[str, Any]] = None
         self._band_row_widgets: Dict[str, BandRowWidget] = {}
         self._selected_band_id: str = next(
             (p.id for p in self._config.profiles if p.enabled),
@@ -1081,9 +1402,9 @@ class MainWindow(QMainWindow):
         self._build_anomaly_tab()
         self._build_config_tab()
 
-        # Global keyboard shortcuts: Esc resets spectrum zoom to default range, F1 opens Help
+        # Global keyboard shortcuts: Esc resets zoom first then dismisses snapshot; F1 opens Help
         self.esc_shortcut = QShortcut(QKeySequence(Qt.Key_Escape), self)
-        self.esc_shortcut.activated.connect(self._reset_spectrum_zoom)
+        self.esc_shortcut.activated.connect(self._handle_escape)
         self.help_shortcut = QShortcut(QKeySequence(Qt.Key_F1), self)
         self.help_shortcut.activated.connect(self._open_help_dialog)
 
@@ -1132,12 +1453,24 @@ class MainWindow(QMainWindow):
                 alerts = sum(1 for h in trace.get("hits", []) if h.get("is_anomaly")) if trace else 0
                 widget.update_profile(prof, alert_count=alerts, lang=self._lang)
 
-        # Spectrum, Zoom Toolbar & Noise panel
+        # Spectrum, Zoom Toolbar, Peak Hold / Mask Bar & Noise panel
         self.canvas.set_language(self._lang)
+        self.waterfall.set_language(self._lang)
         self.zoom_in_btn.setText(self._tr("btn_zoom_in"))
         self.zoom_out_btn.setText(self._tr("btn_zoom_out"))
         self.apply_range_btn.setText(self._tr("btn_apply_zoom_range"))
         self.zoom_reset_btn.setText(self._tr("btn_zoom_reset"))
+        self.peak_hold_cb.setText(self._tr("cb_peak_hold"))
+        self.reset_peak_btn.setText(self._tr("btn_reset_peak"))
+        self.mask_margin_lbl.setText(self._tr("lbl_mask_margin"))
+        self.mask_clear_btn.setText(self._tr("btn_clear_mask"))
+        self.snap_close_btn.setText(self._tr("btn_dismiss_snap"))
+        self.wf_title_lbl.setText(self._tr("wf_title"))
+        self.wf_clear_btn.setText(self._tr("btn_clear_wf"))
+        self.y_fit_btn.setText(self._tr("btn_y_fit"))
+        self._refresh_mask_controls()
+        self._refresh_snapshot_banner()
+        self._sync_y_axis_widgets()
         self.noise_box.setTitle(self._tr("group_noise"))
         self.noise_mode_lbl.setText(self._tr("lbl_mode"))
         self.noise_pct_lbl.setText(self._tr("lbl_pctl"))
@@ -1153,41 +1486,18 @@ class MainWindow(QMainWindow):
             self.cal_btn.setText(self._tr("btn_calibrating"))
         self._update_selected_spectrum()
 
-        # Live filters & table headers
-        self.search_input.setPlaceholderText(self._tr("search_live_placeholder"))
-        self.band_filter.blockSignals(True)
-        if self.band_filter.count() > 0:
-            self.band_filter.setItemText(0, self._tr("filter_all_bands"))
-        self.band_filter.blockSignals(False)
-        self.status_filter.blockSignals(True)
-        self.status_filter.setItemText(0, self._tr("filter_all_signals"))
-        self.status_filter.setItemText(1, self._tr("filter_anomalies_only"))
-        self.status_filter.setItemText(2, self._tr("filter_nominal_only"))
-        self.status_filter.blockSignals(False)
-        self.live_table.setHorizontalHeaderLabels(
-            [
-                self._tr("col_datetime"),
-                self._tr("col_band"),
-                self._tr("col_source"),
-                self._tr("col_freq"),
-                self._tr("col_bw"),
-                self._tr("col_peak"),
-                self._tr("col_snr"),
-                self._tr("col_qc_status"),
-                self._tr("col_detail"),
-            ]
-        )
-        self._apply_live_filters()
-
         # Anomaly tab
         self.anom_search.setPlaceholderText(self._tr("search_anom_placeholder"))
+        self.anom_btn_inspect.setText(self._tr("btn_inspect_snap"))
         self.anom_btn_csv.setText(self._tr("btn_export_csv"))
         self.anom_btn_pdf.setText(self._tr("btn_export_pdf"))
         self.anom_btn_xlsx.setText(self._tr("btn_export_excel"))
         self.anom_btn_clear.setText(self._tr("btn_clear_log"))
+        self.anom_hint_lbl.setText(self._tr("anom_dblclick_hint"))
         self.anom_table.setHorizontalHeaderLabels(
             [
                 self._tr("col_datetime"),
+                self._tr("col_hits"),
                 self._tr("col_severity"),
                 self._tr("col_band"),
                 self._tr("col_source"),
@@ -1208,6 +1518,8 @@ class MainWindow(QMainWindow):
         self.csv_pattern_lbl.setText(self._tr("lbl_filename_pattern"))
         self.csv_flush_lbl.setText(self._tr("lbl_flush_interval"))
         self.csv_batch_lbl.setText(self._tr("lbl_batch_size"))
+        self.scan_passes_lbl.setText(self._tr("lbl_scan_passes"))
+        self.scan_pacing_lbl.setText(self._tr("lbl_scan_pacing"))
         self.qc_group.setTitle(self._tr("group_qc_config"))
         self.cfg_table.setHorizontalHeaderLabels(
             [
@@ -1250,13 +1562,22 @@ class MainWindow(QMainWindow):
         self.disable_all_btn.setToolTip(self._tr("tip_band_all_off"))
         self.band_list.setToolTip(self._tr("tip_band_list"))
 
-        # Spectrum & Zoom Toolbar
+        # Spectrum, Zoom, Peak Hold & Background Mask Toolbar
         self.zoom_range_lbl.setToolTip(self._tr("tip_zoom_range_lbl"))
         self.zoom_out_btn.setToolTip(self._tr("tip_zoom_out"))
         self.zoom_in_btn.setToolTip(self._tr("tip_zoom_in"))
         self.apply_range_btn.setToolTip(self._tr("tip_apply_zoom_range"))
         self.zoom_reset_btn.setToolTip(self._tr("tip_zoom_reset"))
+        self.peak_hold_cb.setToolTip(self._tr("tip_peak_hold"))
+        self.reset_peak_btn.setToolTip(self._tr("tip_reset_peak"))
+        self.y_mode_btn.setToolTip(self._tr("tip_y_mode"))
+        self.y_fit_btn.setToolTip(self._tr("tip_y_fit"))
+        self.mask_rec_btn.setToolTip(self._tr("tip_mask_rec"))
+        self.mask_toggle_btn.setToolTip(self._tr("tip_mask_toggle"))
+        self.mask_margin_spin.setToolTip(self._tr("tip_mask_margin"))
+        self.mask_clear_btn.setToolTip(self._tr("tip_mask_clear"))
         self.canvas.setToolTip(self._tr("tip_canvas"))
+        self.waterfall.setToolTip(self._tr("tip_waterfall"))
 
         # Noise Floor & Base Calibration Panel
         self.noise_mode_lbl.setToolTip(self._tr("tip_noise_mode"))
@@ -1268,11 +1589,6 @@ class MainWindow(QMainWindow):
         self.cal_btn.setToolTip(self._tr("tip_cal_btn"))
         self.noise_readout_lbl.setToolTip(self._tr("tip_noise_readout"))
 
-        # Live filters & signals table
-        self.search_input.setToolTip(self._tr("tip_search_live"))
-        self.band_filter.setToolTip(self._tr("tip_band_filter"))
-        self.status_filter.setToolTip(self._tr("tip_status_filter"))
-        self.live_table.setToolTip(self._tr("tip_live_table"))
         h_handle = self.main_h_splitter.handle(1)
         if h_handle is not None:
             h_handle.setToolTip(self._tr("tip_h_splitter"))
@@ -1282,6 +1598,7 @@ class MainWindow(QMainWindow):
 
         # Anomaly Log tab
         self.anom_search.setToolTip(self._tr("tip_anom_search"))
+        self.anom_btn_inspect.setToolTip(self._tr("tip_anom_inspect"))
         self.anom_btn_csv.setToolTip(self._tr("tip_anom_csv"))
         self.anom_btn_pdf.setToolTip(self._tr("tip_anom_pdf"))
         self.anom_btn_xlsx.setToolTip(self._tr("tip_anom_xlsx"))
@@ -1295,6 +1612,8 @@ class MainWindow(QMainWindow):
         self.csv_pattern_edit.setToolTip(self._tr("tip_cfg_csv_pattern"))
         self.csv_flush_spin.setToolTip(self._tr("tip_cfg_csv_flush"))
         self.csv_batch_spin.setToolTip(self._tr("tip_cfg_csv_batch"))
+        self.scan_passes_spin.setToolTip(self._tr("tip_scan_passes"))
+        self.scan_pacing_spin.setToolTip(self._tr("tip_scan_pacing"))
         self.cfg_table.setToolTip(self._tr("tip_cfg_table"))
         self.save_cfg_btn.setToolTip(self._tr("tip_cfg_apply"))
 
@@ -1324,9 +1643,39 @@ class MainWindow(QMainWindow):
         except Exception:
             report_exception(*sys.exc_info(), context=self._tr("err_help_ctx"), parent=self)
 
-    def _reset_spectrum_zoom(self) -> None:
-        if hasattr(self, "canvas"):
+    def _handle_escape(self) -> None:
+        if hasattr(self, "canvas") and self.canvas.is_zoomed():
             self.canvas.reset_zoom()
+        elif self._active_snapshot is not None:
+            self._dismiss_snapshot()
+
+    def _dismiss_snapshot(self) -> None:
+        if self._active_snapshot is None:
+            return
+        self._active_snapshot = None
+        if hasattr(self, "canvas"):
+            self.canvas.set_snapshot(None)
+        if hasattr(self, "waterfall"):
+            self.waterfall.set_snapshot_freq(None)
+        self._refresh_snapshot_banner()
+
+    def _refresh_snapshot_banner(self) -> None:
+        if not hasattr(self, "snap_banner"):
+            return
+        snap = self._active_snapshot
+        if snap is not None and snap.get("band_id") == self._selected_band_id:
+            self.snap_lbl.setText(
+                self._tr(
+                    "snap_banner",
+                    freq=float(snap.get("freq_mhz", 0.0)),
+                    peak=float(snap.get("peak_dbm", -100.0)),
+                    ts=str(snap.get("timestamp", "")),
+                    reason=str(snap.get("breach_reason", "")),
+                )
+            )
+            self.snap_banner.setVisible(True)
+        else:
+            self.snap_banner.setVisible(False)
 
     def _on_spectrum_zoom_changed(self, is_zoomed: bool, vmin: float, vmax: float, factor: float) -> None:
         if not hasattr(self, "zoom_range_lbl"):
@@ -1342,6 +1691,8 @@ class MainWindow(QMainWindow):
             self.zoom_range_lbl.setStyleSheet("font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: #94A3B8;")
         self.zoom_reset_btn.setEnabled(is_zoomed)
         self.apply_range_btn.setEnabled(is_zoomed and bool(self._selected_band_id))
+        if hasattr(self, "waterfall"):
+            self.waterfall.set_view_range(vmin, vmax)
 
     def _apply_zoomed_range_to_band(self) -> None:
         rng = self.canvas.current_view_range()
@@ -1482,17 +1833,17 @@ class MainWindow(QMainWindow):
         left_rail_lay.addWidget(self.band_panel, 1)
         self.main_h_splitter.addWidget(left_rail)
 
-        # Right Monitor Pane: Vertical Splitter (Resizable Spectrum Pane <-> Noise Panel & Live Signal Log)
+        # Right Monitor Pane: Vertical Splitter (Resizable Spectrum Pane <-> Synchronized Waterfall & Noise Panel)
         self.right_v_splitter = QSplitter(Qt.Vertical)
         self.right_v_splitter.setHandleWidth(6)
         self.right_v_splitter.setChildrenCollapsible(False)
 
-        # Top pane: Zoom Toolbar + Expanding Spectrum Canvas
+        # Top pane: Zoom Toolbar + Peak Hold & Background Mask Bar + Dismissible Snapshot Banner + Spectrum Canvas
         spectrum_pane = QWidget()
-        spectrum_pane.setMinimumHeight(180)
+        spectrum_pane.setMinimumHeight(210)
         spectrum_lay = QVBoxLayout(spectrum_pane)
         spectrum_lay.setContentsMargins(0, 0, 0, 0)
-        spectrum_lay.setSpacing(6)
+        spectrum_lay.setSpacing(5)
 
         zoom_bar = QHBoxLayout()
         zoom_bar.setContentsMargins(0, 0, 0, 0)
@@ -1519,8 +1870,83 @@ class MainWindow(QMainWindow):
         zoom_bar.addWidget(self.zoom_reset_btn)
         spectrum_lay.addLayout(zoom_bar)
 
+        # Y-Axis Scale + Peak Hold + Background Mask Control Strip (no +/- threshold buttons)
+        ctrl_bar = QHBoxLayout()
+        ctrl_bar.setContentsMargins(0, 0, 0, 0)
+        ctrl_bar.setSpacing(6)
+        self.y_mode_btn = QPushButton(self._tr("btn_y_fixed"))
+        self.y_mode_btn.setObjectName("ZoomBtn")
+        self.y_mode_btn.clicked.connect(self._toggle_y_axis_mode)
+        self.y_fit_btn = QPushButton(self._tr("btn_y_fit"))
+        self.y_fit_btn.setObjectName("ZoomBtn")
+        self.y_fit_btn.clicked.connect(self._fit_current_y_axis)
+
+        self.peak_hold_cb = QCheckBox(self._tr("cb_peak_hold"))
+        self.peak_hold_cb.setChecked(self._config.peak_hold_enabled)
+        self.peak_hold_cb.setStyleSheet("color: #FCD34D; font-weight: 600; font-size: 12px;")
+        self.peak_hold_cb.toggled.connect(self._on_peak_hold_toggled)
+        self.reset_peak_btn = QPushButton(self._tr("btn_reset_peak"))
+        self.reset_peak_btn.setObjectName("ZoomBtn")
+        self.reset_peak_btn.clicked.connect(self._reset_peak_hold)
+
+        self.mask_rec_btn = QPushButton(self._tr("btn_record_mask"))
+        self.mask_rec_btn.setObjectName("ZoomBtn")
+        self.mask_rec_btn.clicked.connect(self._record_background_mask)
+        self.mask_toggle_btn = QPushButton(self._tr("btn_mask_off"))
+        self.mask_toggle_btn.setObjectName("ZoomBtn")
+        self.mask_toggle_btn.clicked.connect(self._toggle_background_mask)
+        self.mask_margin_lbl = QLabel(self._tr("lbl_mask_margin"))
+        self.mask_margin_lbl.setStyleSheet("font-size: 11px; color: #94A3B8;")
+        self.mask_margin_spin = QSpinBox()
+        self.mask_margin_spin.setRange(3, 30)
+        self.mask_margin_spin.setValue(10)
+        self.mask_margin_spin.setSuffix(" dB")
+        self.mask_margin_spin.valueChanged.connect(self._on_mask_margin_changed)
+        self.mask_clear_btn = QPushButton(self._tr("btn_clear_mask"))
+        self.mask_clear_btn.setObjectName("ZoomBtn")
+        self.mask_clear_btn.clicked.connect(self._clear_background_mask)
+        self.mask_status_lbl = QLabel(self._tr("mask_status_none"))
+        self.mask_status_lbl.setStyleSheet("font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: #64748B;")
+
+        ctrl_bar.addWidget(self.y_mode_btn)
+        ctrl_bar.addWidget(self.y_fit_btn)
+        ctrl_bar.addSpacing(8)
+        ctrl_bar.addWidget(self.peak_hold_cb)
+        ctrl_bar.addWidget(self.reset_peak_btn)
+        ctrl_bar.addSpacing(8)
+        ctrl_bar.addWidget(self.mask_rec_btn)
+        ctrl_bar.addWidget(self.mask_toggle_btn)
+        ctrl_bar.addWidget(self.mask_margin_lbl)
+        ctrl_bar.addWidget(self.mask_margin_spin)
+        ctrl_bar.addWidget(self.mask_clear_btn)
+        ctrl_bar.addWidget(self.mask_status_lbl, 1)
+        spectrum_lay.addLayout(ctrl_bar)
+
+        # Dismissible vivid magenta Anomaly Snapshot banner
+        self.snap_banner = QFrame()
+        self.snap_banner.setStyleSheet(
+            "QFrame { background: rgba(74, 4, 78, 0.88); border: 1px solid #C026D3; border-radius: 4px; }"
+        )
+        snap_lay = QHBoxLayout(self.snap_banner)
+        snap_lay.setContentsMargins(10, 4, 8, 4)
+        snap_lay.setSpacing(8)
+        self.snap_lbl = QLabel()
+        self.snap_lbl.setStyleSheet("color: #FAE8FF; font-family: 'IBM Plex Mono', monospace; font-size: 11px; font-weight: 600; border: none; background: transparent;")
+        self.snap_close_btn = QPushButton(self._tr("btn_dismiss_snap"))
+        self.snap_close_btn.setStyleSheet(
+            "QPushButton { background: #701A75; color: #FAE8FF; border: 1px solid #D946EF; padding: 2px 10px; font-size: 11px; }"
+            "QPushButton:hover { background: #86198F; }"
+        )
+        self.snap_close_btn.clicked.connect(self._dismiss_snapshot)
+        snap_lay.addWidget(self.snap_lbl, 1)
+        snap_lay.addWidget(self.snap_close_btn)
+        self.snap_banner.setVisible(False)
+        spectrum_lay.addWidget(self.snap_banner)
+
         self.canvas = SpectrumCanvas(lang=self._lang)
+        self.canvas.set_peak_hold_enabled(self._config.peak_hold_enabled)
         self.canvas.zoom_changed.connect(self._on_spectrum_zoom_changed)
+        self.canvas.snapshot_dismiss_requested.connect(self._dismiss_snapshot)
         self.zoom_in_btn.clicked.connect(self.canvas.zoom_in)
         self.zoom_out_btn.clicked.connect(self.canvas.zoom_out)
         self.apply_range_btn.clicked.connect(self._apply_zoomed_range_to_band)
@@ -1528,12 +1954,30 @@ class MainWindow(QMainWindow):
         spectrum_lay.addWidget(self.canvas, 1)
         self.right_v_splitter.addWidget(spectrum_pane)
 
-        # Bottom pane: Noise Calibration Panel + Filterable Live Signal Log Table
+        # Bottom pane: Live Waterfall (Spectrogram) directly under Spectrum + Noise Calibration Panel
         log_pane = QWidget()
-        log_pane.setMinimumHeight(140)
+        log_pane.setMinimumHeight(180)
         log_lay = QVBoxLayout(log_pane)
         log_lay.setContentsMargins(0, 4, 0, 0)
         log_lay.setSpacing(6)
+
+        wf_bar = QHBoxLayout()
+        wf_bar.setContentsMargins(0, 0, 0, 0)
+        wf_bar.setSpacing(8)
+        self.wf_title_lbl = QLabel(self._tr("wf_title"))
+        self.wf_title_lbl.setStyleSheet("font-size: 12px; font-weight: 700; color: #CBD5E1;")
+        self.wf_count_lbl = QLabel(self._tr("wf_rows", n=0))
+        self.wf_count_lbl.setStyleSheet("font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: #64748B;")
+        self.wf_clear_btn = QPushButton(self._tr("btn_clear_wf"))
+        self.wf_clear_btn.setObjectName("ZoomBtn")
+        self.wf_clear_btn.clicked.connect(self._clear_waterfall)
+        wf_bar.addWidget(self.wf_title_lbl)
+        wf_bar.addWidget(self.wf_count_lbl, 1)
+        wf_bar.addWidget(self.wf_clear_btn)
+        log_lay.addLayout(wf_bar)
+
+        self.waterfall = WaterfallWidget(lang=self._lang)
+        log_lay.addWidget(self.waterfall, 1)
 
         # Noise Floor & Real-Data Base Noise Calibration Panel
         self.noise_box = QGroupBox(self._tr("group_noise"))
@@ -1570,35 +2014,10 @@ class MainWindow(QMainWindow):
         noise_lay.addWidget(self.noise_readout_lbl, 1)
         log_lay.addWidget(self.noise_box)
 
-        filter_bar = QHBoxLayout()
-        self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText(self._tr("search_live_placeholder"))
-        self.search_input.textChanged.connect(self._apply_live_filters)
-        self.band_filter = QComboBox()
-        self.band_filter.addItem(self._tr("filter_all_bands"), "__ALL__")
-        for p in self._config.profiles:
-            self.band_filter.addItem(p.name, p.name)
-        self.band_filter.currentIndexChanged.connect(self._apply_live_filters)
-        self.status_filter = QComboBox()
-        self.status_filter.addItem(self._tr("filter_all_signals"), "all")
-        self.status_filter.addItem(self._tr("filter_anomalies_only"), "anomalies")
-        self.status_filter.addItem(self._tr("filter_nominal_only"), "nominal")
-        self.status_filter.currentIndexChanged.connect(self._apply_live_filters)
-        filter_bar.addWidget(self.search_input, 2)
-        filter_bar.addWidget(self.band_filter, 1)
-        filter_bar.addWidget(self.status_filter, 1)
-        log_lay.addLayout(filter_bar)
-
-        self.live_table = QTableWidget(0, 9)
-        self.live_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.live_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.live_table.cellClicked.connect(self._on_live_table_row_clicked)
-        log_lay.addWidget(self.live_table, 1)
-
         self.right_v_splitter.addWidget(log_pane)
-        self.right_v_splitter.setStretchFactor(0, 2)
-        self.right_v_splitter.setStretchFactor(1, 3)
-        self.right_v_splitter.setSizes([320, 440])
+        self.right_v_splitter.setStretchFactor(0, 3)
+        self.right_v_splitter.setStretchFactor(1, 2)
+        self.right_v_splitter.setSizes([420, 340])
 
         self.main_h_splitter.addWidget(self.right_v_splitter)
         self.main_h_splitter.setSizes([320, 1020])
@@ -1614,24 +2033,38 @@ class MainWindow(QMainWindow):
         self.anom_search = QLineEdit()
         self.anom_search.setPlaceholderText(self._tr("search_anom_placeholder"))
         self.anom_search.textChanged.connect(self._refresh_anomaly_table)
+        self.anom_btn_inspect = QPushButton(self._tr("btn_inspect_snap"))
+        self.anom_btn_inspect.setStyleSheet(
+            "QPushButton { background: #4A044E; color: #FAE8FF; border: 1px solid #C026D3; padding: 6px 12px; }"
+            "QPushButton:hover { background: #701A75; }"
+        )
         self.anom_btn_csv = QPushButton(self._tr("btn_export_csv"))
         self.anom_btn_pdf = QPushButton(self._tr("btn_export_pdf"))
         self.anom_btn_xlsx = QPushButton(self._tr("btn_export_excel"))
         self.anom_btn_clear = QPushButton(self._tr("btn_clear_log"))
+        self.anom_btn_inspect.clicked.connect(self._inspect_selected_anomaly)
         self.anom_btn_csv.clicked.connect(self._export_anomalies_csv)
         self.anom_btn_pdf.clicked.connect(self._export_anomalies_pdf)
         self.anom_btn_xlsx.clicked.connect(self._export_excel)
         self.anom_btn_clear.clicked.connect(self._clear_anomalies)
         bar.addWidget(self.anom_search, 1)
+        bar.addWidget(self.anom_btn_inspect)
         bar.addWidget(self.anom_btn_csv)
         bar.addWidget(self.anom_btn_pdf)
         bar.addWidget(self.anom_btn_xlsx)
         bar.addWidget(self.anom_btn_clear)
         lay.addLayout(bar)
 
-        self.anom_table = QTableWidget(0, 9)
+        self.anom_hint_lbl = QLabel(self._tr("anom_dblclick_hint"))
+        self.anom_hint_lbl.setStyleSheet("font-size: 11px; color: #D946EF;")
+        lay.addWidget(self.anom_hint_lbl)
+
+        self.anom_table = QTableWidget(0, 10)
         self.anom_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.anom_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.anom_table.setSelectionMode(QTableWidget.SingleSelection)
         self.anom_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.anom_table.cellDoubleClicked.connect(self._on_anomaly_double_clicked)
         lay.addWidget(self.anom_table, 1)
         self.tabs.addTab(tab, self._tr("tab_anomalies", count=0))
 
@@ -1652,6 +2085,13 @@ class MainWindow(QMainWindow):
         self.csv_batch_spin = QSpinBox()
         self.csv_batch_spin.setRange(1, 500)
         self.csv_batch_spin.setValue(self._config.csv.batch_size)
+        self.scan_passes_spin = QSpinBox()
+        self.scan_passes_spin.setRange(1, 10)
+        self.scan_passes_spin.setValue(max(1, min(10, self._config.passes)))
+        self.scan_pacing_spin = QSpinBox()
+        self.scan_pacing_spin.setRange(0, 30000)
+        self.scan_pacing_spin.setSingleStep(50)
+        self.scan_pacing_spin.setValue(max(0, min(30000, self._config.sweep_interval_ms)))
         self.csv_browse_btn = QPushButton(self._tr("btn_choose_folder"))
         self.csv_browse_btn.clicked.connect(self._browse_csv_dir)
         dir_row = QHBoxLayout()
@@ -1661,11 +2101,15 @@ class MainWindow(QMainWindow):
         self.csv_pattern_lbl = QLabel(self._tr("lbl_filename_pattern"))
         self.csv_flush_lbl = QLabel(self._tr("lbl_flush_interval"))
         self.csv_batch_lbl = QLabel(self._tr("lbl_batch_size"))
+        self.scan_passes_lbl = QLabel(self._tr("lbl_scan_passes"))
+        self.scan_pacing_lbl = QLabel(self._tr("lbl_scan_pacing"))
         csv_form.addRow(self.csv_enable_cb)
         csv_form.addRow(self.csv_dir_lbl, dir_row)
         csv_form.addRow(self.csv_pattern_lbl, self.csv_pattern_edit)
         csv_form.addRow(self.csv_flush_lbl, self.csv_flush_spin)
         csv_form.addRow(self.csv_batch_lbl, self.csv_batch_spin)
+        csv_form.addRow(self.scan_passes_lbl, self.scan_passes_spin)
+        csv_form.addRow(self.scan_pacing_lbl, self.scan_pacing_spin)
         lay.addWidget(self.csv_group)
 
         # Editable Ranges & QC Table
@@ -1753,6 +2197,8 @@ class MainWindow(QMainWindow):
             updated_profiles.append(p)
 
         self._config.csv = new_csv
+        self._config.passes = self.scan_passes_spin.value()
+        self._config.sweep_interval_ms = self.scan_pacing_spin.value()
         self._config.profiles = updated_profiles
         self._csv_writer.update_config(new_csv)
         self.live_csv_enable_cb.setChecked(new_csv.enabled)
@@ -1776,6 +2222,7 @@ class MainWindow(QMainWindow):
 
     def _calibrate_base_noise(self) -> None:
         """Measures real-data base noise safely without conflicting over an already-open COM port."""
+        self._dismiss_snapshot()
         prof = next((p for p in self._config.profiles if p.id == self._selected_band_id), None)
         if prof is None:
             enabled = [p for p in self._config.profiles if p.enabled]
@@ -1785,6 +2232,8 @@ class MainWindow(QMainWindow):
             return
 
         if self._cal_worker and self._cal_worker.isRunning():
+            return
+        if self._mask_worker and self._mask_worker.isRunning():
             return
 
         n_sweeps = self.cal_sweeps_spin.value()
@@ -1807,6 +2256,216 @@ class MainWindow(QMainWindow):
         self._cal_worker.calibration_finished.connect(self._on_calibration_finished)
         self._cal_worker.calibration_error.connect(self._on_calibration_error)
         self._cal_worker.start()
+
+    def _expand_adaptive_y(self, band_id: str, values: List[float]) -> None:
+        if not band_id or not values:
+            return
+        finite = [float(v) for v in values if math.isfinite(float(v))]
+        if not finite:
+            return
+        lo, hi = min(finite), max(finite)
+        prev = self._adaptive_y_by_band.get(band_id)
+        if prev is None:
+            self._adaptive_y_by_band[band_id] = (lo, hi)
+        else:
+            self._adaptive_y_by_band[band_id] = (min(prev[0], lo), max(prev[1], hi))
+
+    def _resolve_active_y_range(self, band_id: str) -> Tuple[float, float]:
+        if self._config.y_axis_mode != "adaptive":
+            return -120.0, -20.0
+        bounds = self._adaptive_y_by_band.get(band_id)
+        if bounds is None:
+            tr = self._traces_by_band.get(band_id)
+            if tr and tr.get("power_dbm"):
+                vals = [float(v) for v in tr["power_dbm"] if math.isfinite(float(v))]
+                if vals:
+                    bounds = (min(vals), max(vals))
+        if self._active_snapshot and self._active_snapshot.get("band_id") == band_id:
+            sp = self._active_snapshot.get("power_dbm") or []
+            svals = [float(v) for v in sp if math.isfinite(float(v))]
+            if svals:
+                slo, shi = min(svals), max(svals)
+                bounds = (slo, shi) if bounds is None else (min(bounds[0], slo), max(bounds[1], shi))
+        if bounds is None:
+            return -120.0, -20.0
+        lo, hi = bounds
+        min_d = float(math.floor((lo - 6.0) / 5.0) * 5)
+        max_d = float(math.ceil((hi + 8.0) / 5.0) * 5)
+        min_d = max(-150.0, min(0.0, min_d))
+        max_d = min(20.0, max(min_d + 20.0, max_d))
+        return min_d, max_d
+
+    def _sync_y_axis_widgets(self) -> None:
+        y_min, y_max = self._resolve_active_y_range(self._selected_band_id)
+        if hasattr(self, "canvas"):
+            self.canvas.set_y_range(y_min, y_max)
+        if hasattr(self, "waterfall"):
+            self.waterfall.set_y_range(y_min, y_max)
+        if hasattr(self, "y_mode_btn"):
+            if self._config.y_axis_mode == "adaptive":
+                self.y_mode_btn.setText(self._tr("btn_y_auto", lo=int(round(y_min)), hi=int(round(y_max))))
+                self.y_mode_btn.setStyleSheet(
+                    "QPushButton { background: #083344; color: #67E8F9; border: 1px solid #06B6D4; padding: 3px 10px; font-size: 12px; }"
+                )
+            else:
+                self.y_mode_btn.setText(self._tr("btn_y_fixed"))
+                self.y_mode_btn.setStyleSheet("")
+        if hasattr(self, "y_fit_btn"):
+            self.y_fit_btn.setEnabled(self._selected_band_id in self._traces_by_band)
+
+    def _toggle_y_axis_mode(self) -> None:
+        self._config.y_axis_mode = "fixed" if self._config.y_axis_mode == "adaptive" else "adaptive"
+        if self._config.y_axis_mode == "adaptive" and self._selected_band_id not in self._adaptive_y_by_band:
+            tr = self._traces_by_band.get(self._selected_band_id)
+            if tr and tr.get("power_dbm"):
+                self._expand_adaptive_y(self._selected_band_id, tr["power_dbm"])
+        save_config(self._config, CONFIG_PATH)
+        self._sync_y_axis_widgets()
+
+    def _fit_current_y_axis(self) -> None:
+        tr = self._traces_by_band.get(self._selected_band_id)
+        if tr and tr.get("power_dbm"):
+            vals = [float(v) for v in tr["power_dbm"] if math.isfinite(float(v))]
+            if vals:
+                self._adaptive_y_by_band[self._selected_band_id] = (min(vals), max(vals))
+        self._config.y_axis_mode = "adaptive"
+        save_config(self._config, CONFIG_PATH)
+        self._sync_y_axis_widgets()
+
+    def _on_peak_hold_toggled(self, checked: bool) -> None:
+        self._config.peak_hold_enabled = checked
+        if hasattr(self, "canvas"):
+            self.canvas.set_peak_hold_enabled(checked)
+        save_config(self._config, CONFIG_PATH)
+
+    def _reset_peak_hold(self) -> None:
+        self._peak_hold_by_band.pop(self._selected_band_id, None)
+        trace = self._traces_by_band.get(self._selected_band_id)
+        if trace is not None and "power_dbm" in trace:
+            trace["peak_hold_dbm"] = list(trace["power_dbm"])
+            self.canvas.set_trace(trace)
+
+    def _clear_waterfall(self) -> None:
+        if hasattr(self, "waterfall") and self._selected_band_id:
+            self.waterfall.clear_band(self._selected_band_id)
+            self.wf_count_lbl.setText(self._tr("wf_rows", n=0))
+
+    def _refresh_mask_controls(self) -> None:
+        if not hasattr(self, "mask_toggle_btn"):
+            return
+        mask = self._config.reference_masks.get(self._selected_band_id)
+        has_mask = isinstance(mask, dict) and bool(mask.get("freqs_mhz")) and bool(mask.get("mask_dbm"))
+        enabled = has_mask and bool(mask.get("enabled", False))
+        margin = int(round(float(mask.get("margin_db", 10.0)))) if has_mask else 10
+
+        self.mask_toggle_btn.setEnabled(has_mask)
+        self.mask_clear_btn.setEnabled(has_mask)
+        self.mask_margin_spin.setEnabled(has_mask)
+        self.mask_margin_spin.blockSignals(True)
+        self.mask_margin_spin.setValue(max(3, min(30, margin)))
+        self.mask_margin_spin.blockSignals(False)
+
+        if self.mask_rec_btn.isEnabled():
+            self.mask_rec_btn.setText(self._tr("btn_record_mask"))
+
+        if enabled:
+            self.mask_toggle_btn.setText(self._tr("btn_mask_on"))
+            self.mask_toggle_btn.setStyleSheet(
+                "QPushButton { background: #064E3B; color: #6EE7B7; border: 1px solid #10B981; padding: 3px 10px; font-size: 12px; }"
+            )
+            self.mask_status_lbl.setText(self._tr("mask_status_ready", margin=margin))
+            self.mask_status_lbl.setStyleSheet("font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: #4ADE80;")
+        else:
+            self.mask_toggle_btn.setText(self._tr("btn_mask_off"))
+            self.mask_toggle_btn.setStyleSheet("")
+            self.mask_status_lbl.setText(
+                self._tr("mask_status_ready", margin=margin) if has_mask else self._tr("mask_status_none")
+            )
+            self.mask_status_lbl.setStyleSheet("font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: #64748B;")
+
+    def _record_background_mask(self) -> None:
+        self._dismiss_snapshot()
+        prof = next((p for p in self._config.profiles if p.id == self._selected_band_id), None)
+        if prof is None:
+            QMessageBox.warning(self, self._tr("dlg_no_band_title"), self._tr("dlg_no_band_msg"))
+            return
+        if (self._mask_worker and self._mask_worker.isRunning()) or (self._cal_worker and self._cal_worker.isRunning()):
+            return
+        self.mask_rec_btn.setEnabled(False)
+        self.mask_rec_btn.setText(self._tr("btn_mask_recording", done=0, total=10))
+        if self._worker and self._worker.isRunning():
+            self._worker.request_mask_recording(prof.id, 10)
+            return
+        self._mask_worker = MaskRecordingWorker(self._config, prof, 10)
+        self._mask_worker.trace_ready.connect(self._on_trace_ready)
+        self._mask_worker.mask_progress.connect(self._on_mask_progress)
+        self._mask_worker.mask_finished.connect(self._on_mask_finished)
+        self._mask_worker.mask_error.connect(self._on_mask_error)
+        self._mask_worker.start()
+
+    def _on_mask_progress(self, _band_name: str, done: int, total: int) -> None:
+        self.mask_rec_btn.setText(self._tr("btn_mask_recording", done=done, total=total))
+
+    def _on_mask_finished(self, band_id: str, _band_name: str, mask_dict: Dict[str, Any]) -> None:
+        self.mask_rec_btn.setEnabled(True)
+        self.mask_rec_btn.setText(self._tr("btn_record_mask"))
+        self._config.reference_masks[band_id] = mask_dict
+        if self._worker:
+            self._worker.update_config(self._config)
+        save_config(self._config, CONFIG_PATH)
+        self._apply_mask_to_cached_trace(band_id)
+        self._refresh_mask_controls()
+        self._update_selected_spectrum()
+
+    def _on_mask_error(self, msg: str) -> None:
+        self.mask_rec_btn.setEnabled(True)
+        self.mask_rec_btn.setText(self._tr("btn_record_mask"))
+        QMessageBox.critical(self, self._tr("mask_rec_failed"), msg)
+
+    def _toggle_background_mask(self) -> None:
+        mask = self._config.reference_masks.get(self._selected_band_id)
+        if not isinstance(mask, dict):
+            return
+        mask["enabled"] = not bool(mask.get("enabled", False))
+        if self._worker:
+            self._worker.update_config(self._config)
+        save_config(self._config, CONFIG_PATH)
+        self._apply_mask_to_cached_trace(self._selected_band_id)
+        self._refresh_mask_controls()
+        self._update_selected_spectrum()
+
+    def _on_mask_margin_changed(self, value: int) -> None:
+        mask = self._config.reference_masks.get(self._selected_band_id)
+        if not isinstance(mask, dict):
+            return
+        mask["margin_db"] = float(value)
+        if self._worker:
+            self._worker.update_config(self._config)
+        save_config(self._config, CONFIG_PATH)
+        self._apply_mask_to_cached_trace(self._selected_band_id)
+        self._refresh_mask_controls()
+        self._update_selected_spectrum()
+
+    def _clear_background_mask(self) -> None:
+        if self._selected_band_id in self._config.reference_masks:
+            del self._config.reference_masks[self._selected_band_id]
+            if self._worker:
+                self._worker.update_config(self._config)
+            save_config(self._config, CONFIG_PATH)
+            self._apply_mask_to_cached_trace(self._selected_band_id)
+            self._refresh_mask_controls()
+            self._update_selected_spectrum()
+
+    def _apply_mask_to_cached_trace(self, band_id: str) -> None:
+        trace = self._traces_by_band.get(band_id)
+        if trace is None:
+            return
+        mask = self._config.reference_masks.get(band_id)
+        if isinstance(mask, dict) and mask.get("enabled"):
+            trace["mask_limit_dbm"] = [interpolate_mask_limit(float(f), mask) for f in trace.get("freqs_mhz", [])]
+            trace["mask_margin_db"] = float(mask.get("margin_db", 10.0))
+        else:
+            trace["mask_limit_dbm"] = None
 
     def _on_calibration_progress(self, band_name: str, completed: int, total: int) -> None:
         self.noise_readout_lbl.setText(
@@ -1910,7 +2569,10 @@ class MainWindow(QMainWindow):
         band_id = current.data(Qt.UserRole)
         if not band_id:
             return
+        if band_id != self._selected_band_id:
+            self._dismiss_snapshot()
         self._selected_band_id = band_id
+        self._refresh_mask_controls()
         self._update_selected_spectrum()
 
     def _on_band_item_double_clicked(self, item: QListWidgetItem) -> None:
@@ -1922,22 +2584,15 @@ class MainWindow(QMainWindow):
                 self._toggle_band(band_id, not p.enabled)
                 break
 
-    def _on_live_table_row_clicked(self, row: int, _col: int) -> None:
-        item = self.live_table.item(row, 1)
-        if item is None:
-            return
-        band_name = item.text()
-        for idx, prof in enumerate(self._config.profiles):
-            if prof.name == band_name:
-                self.band_list.setCurrentRow(idx)
-                break
-
     def _update_selected_spectrum(self) -> None:
         prof = next((p for p in self._config.profiles if p.id == self._selected_band_id), None)
         trace = self._traces_by_band.get(self._selected_band_id)
+        default_rng = (prof.start_mhz, prof.stop_mhz) if prof is not None else None
+        b_id = prof.id if prof is not None else ""
+        if hasattr(self, "waterfall"):
+            self.waterfall.set_band(b_id, default_range=default_rng)
+            self.wf_count_lbl.setText(self._tr("wf_rows", n=self.waterfall.row_count(b_id)))
         if hasattr(self, "canvas"):
-            default_rng = (prof.start_mhz, prof.stop_mhz) if prof is not None else None
-            b_id = prof.id if prof is not None else ""
             if trace is not None:
                 self.canvas.set_trace(trace, default_range=default_rng, band_id=b_id)
             elif prof is not None:
@@ -1954,11 +2609,32 @@ class MainWindow(QMainWindow):
                 self.noise_readout_lbl.setText(self._tr("noise_base_value", name=prof.name, val=base_val))
             else:
                 self.noise_readout_lbl.setText(self._tr("noise_base_uncal", name=prof.name))
+        self._refresh_mask_controls()
+        self._refresh_snapshot_banner()
+        self._sync_y_axis_widgets()
 
     def _on_trace_ready(self, trace: Dict[str, Any]) -> None:
         band_id = trace.get("band_id", "")
         if band_id:
+            pwr = trace.get("power_dbm", [])
+            freqs = trace.get("freqs_mhz", [])
+            # Update Peak Hold + gentle 0.6 dB/sweep decay per band
+            prev_pk = self._peak_hold_by_band.get(band_id)
+            if prev_pk is None or len(prev_pk) != len(pwr):
+                new_pk = [float(v) for v in pwr]
+            else:
+                new_pk = [max(float(v), float(p) - 0.6) for v, p in zip(pwr, prev_pk)]
+            self._peak_hold_by_band[band_id] = new_pk
+            trace["peak_hold_dbm"] = new_pk
+            self._expand_adaptive_y(band_id, pwr)
+            self._expand_adaptive_y(band_id, new_pk)
+
             self._traces_by_band[band_id] = trace
+            if hasattr(self, "waterfall") and freqs and pwr:
+                self.waterfall.push_row(band_id, freqs, pwr)
+                if band_id == self._selected_band_id:
+                    self.wf_count_lbl.setText(self._tr("wf_rows", n=self.waterfall.row_count(band_id)))
+
             prof = next((p for p in self._config.profiles if p.id == band_id), None)
             widget = self._band_row_widgets.get(band_id)
             if prof is not None and widget is not None:
@@ -1966,6 +2642,7 @@ class MainWindow(QMainWindow):
                 widget.update_profile(prof, alert_count=alerts, lang=self._lang)
 
         if not self._selected_band_id or band_id == self._selected_band_id:
+            self._sync_y_axis_widgets()
             self.canvas.set_trace(trace)
 
     def _toggle_band(self, band_id: str, enabled: bool) -> None:
@@ -2006,12 +2683,17 @@ class MainWindow(QMainWindow):
             self._csv_writer.stop()
             self.cal_btn.setEnabled(True)
             self.cal_btn.setText(self._tr("btn_measure_base"))
+            self.mask_rec_btn.setEnabled(True)
+            self.mask_rec_btn.setText(self._tr("btn_record_mask"))
             self.start_btn.setText(self._tr("btn_start_scan"))
             return
 
         if self._cal_worker and self._cal_worker.isRunning():
             self._cal_worker.stop()
             self._cal_worker.wait(3000)
+        if self._mask_worker and self._mask_worker.isRunning():
+            self._mask_worker.stop()
+            self._mask_worker.wait(3000)
 
         self._csv_writer.start()
         self._worker = TinySAScannerWorker(self._config)
@@ -2022,6 +2704,9 @@ class MainWindow(QMainWindow):
         self._worker.calibration_progress.connect(self._on_calibration_progress)
         self._worker.calibration_finished.connect(self._on_calibration_finished)
         self._worker.calibration_error.connect(self._on_calibration_error)
+        self._worker.mask_progress.connect(self._on_mask_progress)
+        self._worker.mask_finished.connect(self._on_mask_finished)
+        self._worker.mask_error.connect(self._on_mask_error)
         self._worker.start()
         self.start_btn.setText(self._tr("btn_stop_scan"))
 
@@ -2029,56 +2714,101 @@ class MainWindow(QMainWindow):
         self.start_btn.setText(self._tr("btn_start_scan"))
         self.cal_btn.setEnabled(True)
         self.cal_btn.setText(self._tr("btn_measure_base"))
+        self.mask_rec_btn.setEnabled(True)
+        self.mask_rec_btn.setText(self._tr("btn_record_mask"))
         QMessageBox.critical(self, self._tr("dlg_scanner_err_title"), msg)
 
     def _on_signals_received(self, batch: List[Dict[str, Any]]) -> None:
+        now_mono = time.monotonic()
+        debounce_sec = float(getattr(self._config, "debounce_sec", 8.0))
         for sig in batch:
             self._all_signals.insert(0, sig)
             self._csv_writer.enqueue(sig)
             if sig["is_anomaly"]:
-                self._anomalies.insert(0, sig)
+                band_id = sig["band_id"]
+                prof = next((p for p in self._config.profiles if p.id == band_id), None)
+                bucket_mhz = max(0.05, ((prof.stop_mhz - prof.start_mhz) / 40.0) if prof else 0.5)
+                tr_ref = self._traces_by_band.get(band_id)
+                snap = None
+                if tr_ref and tr_ref.get("freqs_mhz") and tr_ref.get("power_dbm"):
+                    snap = {
+                        "band_id": band_id,
+                        "band_name": sig["band_name"],
+                        "freqs_mhz": list(tr_ref["freqs_mhz"]),
+                        "power_dbm": list(tr_ref["power_dbm"]),
+                        "freq_mhz": sig["freq_mhz"],
+                        "peak_dbm": sig["peak_dbm"],
+                        "timestamp": sig["timestamp"],
+                        "breach_reason": sig["breach_reason"],
+                    }
+
+                # 8 s Debounce / Cooldown Aggregation: merge repeated hits in the same frequency bucket
+                merged = False
+                for existing in self._anomalies:
+                    if (
+                        existing.get("band_id") == band_id
+                        and abs(float(existing.get("freq_mhz", 0.0)) - float(sig["freq_mhz"])) <= bucket_mhz
+                        and (now_mono - float(existing.get("_last_mono", 0.0))) <= debounce_sec
+                    ):
+                        existing["hit_count"] = int(existing.get("hit_count", 1)) + 1
+                        existing["last_seen"] = sig["timestamp"]
+                        existing["_last_mono"] = now_mono
+                        if float(sig["peak_dbm"]) >= float(existing.get("peak_dbm", -200.0)):
+                            existing["peak_dbm"] = sig["peak_dbm"]
+                            existing["snr_db"] = sig["snr_db"]
+                            existing["freq_mhz"] = sig["freq_mhz"]
+                            existing["severity"] = sig["severity"]
+                            existing["breach_reason"] = sig["breach_reason"]
+                            if snap is not None:
+                                existing["snapshot"] = snap
+                        merged = True
+                        break
+                if not merged:
+                    rec = dict(sig)
+                    rec["hit_count"] = 1
+                    rec["last_seen"] = sig["timestamp"]
+                    rec["_last_mono"] = now_mono
+                    if snap is not None:
+                        rec["snapshot"] = snap
+                    self._anomalies.insert(0, rec)
+
         self._all_signals = self._all_signals[:500]
+        self._anomalies = self._anomalies[:400]
         self.tabs.setTabText(1, self._tr("tab_anomalies", count=len(self._anomalies)))
-        self._apply_live_filters()
         self._refresh_anomaly_table()
 
-    def _apply_live_filters(self) -> None:
-        q = self.search_input.text().strip().lower()
-        band_data = self.band_filter.currentData()
-        status_data = self.status_filter.currentData()
+    def _inspect_anomaly_record(self, rec: Dict[str, Any]) -> None:
+        band_id = rec.get("band_id", "")
+        snap = rec.get("snapshot")
+        # Select matching band in left list without dismissing our new snapshot
+        self._active_snapshot = snap if isinstance(snap, dict) else None
+        if band_id:
+            self._selected_band_id = band_id
+            self.band_list.blockSignals(True)
+            for idx, prof in enumerate(self._config.profiles):
+                if prof.id == band_id:
+                    self.band_list.setCurrentRow(idx)
+                    break
+            self.band_list.blockSignals(False)
+        self.tabs.setCurrentIndex(0)
+        self._update_selected_spectrum()
+        self.canvas.set_snapshot(self._active_snapshot)
+        if hasattr(self, "waterfall"):
+            self.waterfall.set_snapshot_freq(
+                float(self._active_snapshot["freq_mhz"]) if self._active_snapshot else float(rec.get("freq_mhz", 0.0))
+            )
+        self._refresh_snapshot_banner()
 
-        rows = []
-        for s in self._all_signals:
-            if band_data != "__ALL__" and s["band_name"] != band_data:
-                continue
-            if status_data == "anomalies" and not s["is_anomaly"]:
-                continue
-            if status_data == "nominal" and s["is_anomaly"]:
-                continue
-            hay = f"{s['band_name']} {s['source']} {s['freq_mhz']} {s['breach_reason']}".lower()
-            if q and q not in hay:
-                continue
-            rows.append(s)
+    def _on_anomaly_double_clicked(self, row: int, _col: int) -> None:
+        if 0 <= row < len(self._filtered_anomalies):
+            self._inspect_anomaly_record(self._filtered_anomalies[row])
 
-        self.live_table.setRowCount(len(rows))
-        for r, s in enumerate(rows):
-            vals = [
-                s["timestamp"],
-                s["band_name"],
-                s["source"],
-                f"{s['freq_mhz']:.3f}",
-                f"{s['bw_khz']:.1f}",
-                f"{s['peak_dbm']:.1f}",
-                f"+{s['snr_db']:.1f}",
-                self._tr("status_anomaly") if s["is_anomaly"] else self._tr("status_nominal"),
-                s["breach_reason"] or self._tr("detail_within_qc"),
-            ]
-            for c, v in enumerate(vals):
-                item = QTableWidgetItem(v)
-                if s["is_anomaly"]:
-                    item.setBackground(QColor(127, 29, 29, 175))
-                    item.setForeground(QColor("#FECACA"))
-                self.live_table.setItem(r, c, item)
+    def _inspect_selected_anomaly(self) -> None:
+        row = self.anom_table.currentRow()
+        if row < 0 and self._filtered_anomalies:
+            row = 0
+        if 0 <= row < len(self._filtered_anomalies):
+            self._inspect_anomaly_record(self._filtered_anomalies[row])
 
     def _refresh_anomaly_table(self) -> None:
         q = self.anom_search.text().strip().lower()
@@ -2087,11 +2817,18 @@ class MainWindow(QMainWindow):
             for a in self._anomalies
             if not q or q in f"{a['band_name']} {a['source']} {a['breach_reason']} {a['freq_mhz']}".lower()
         ]
+        self._filtered_anomalies = filtered
+        self.anom_btn_inspect.setEnabled(len(filtered) > 0)
         self.anom_table.setRowCount(len(filtered))
         for r, a in enumerate(filtered):
             sev_label = self._tr("sev_critical") if a["severity"] == "Critical" else self._tr("sev_high")
+            hits = int(a.get("hit_count", 1))
+            ts_txt = a["timestamp"]
+            if a.get("last_seen") and a["last_seen"] != ts_txt:
+                ts_txt = f"{ts_txt[11:19]} → {str(a['last_seen'])[11:19]}"
             vals = [
-                a["timestamp"],
+                ts_txt,
+                f"×{hits}" if hits > 1 else "1",
                 sev_label,
                 a["band_name"],
                 a["source"],
@@ -2104,7 +2841,7 @@ class MainWindow(QMainWindow):
             for c, v in enumerate(vals):
                 item = QTableWidgetItem(v)
                 item.setBackground(QColor(127, 29, 29, 130))
-                item.setForeground(QColor("#FEE2E2"))
+                item.setForeground(QColor("#F5D0FE") if c == 1 and hits > 1 else QColor("#FEE2E2"))
                 self.anom_table.setItem(r, c, item)
 
     def _refresh_csv_status(self) -> None:
@@ -2118,6 +2855,7 @@ class MainWindow(QMainWindow):
 
     def _clear_anomalies(self) -> None:
         self._anomalies.clear()
+        self._dismiss_snapshot()
         self.tabs.setTabText(1, self._tr("tab_anomalies", count=0))
         self._refresh_anomaly_table()
 
@@ -2167,9 +2905,6 @@ class MainWindow(QMainWindow):
                 "selected_band_id": self._selected_band_id,
                 "h_splitter_sizes": self.main_h_splitter.sizes(),
                 "v_splitter_sizes": self.right_v_splitter.sizes(),
-                "search_text": self.search_input.text(),
-                "band_filter": self.band_filter.currentData(),
-                "status_filter": self.status_filter.currentData(),
                 "anom_search": self.anom_search.text(),
                 "cal_sweeps": self.cal_sweeps_spin.value(),
                 "was_scanning": bool(self._worker and self._worker.isRunning()),
@@ -2210,16 +2945,6 @@ class MainWindow(QMainWindow):
                 self._populate_band_list()
                 self._update_selected_spectrum()
 
-            if isinstance(state.get("search_text"), str):
-                self.search_input.setText(state["search_text"])
-            if state.get("band_filter") is not None:
-                b_idx = self.band_filter.findData(state["band_filter"])
-                if b_idx >= 0:
-                    self.band_filter.setCurrentIndex(b_idx)
-            if state.get("status_filter") is not None:
-                s_idx = self.status_filter.findData(state["status_filter"])
-                if s_idx >= 0:
-                    self.status_filter.setCurrentIndex(s_idx)
             if isinstance(state.get("anom_search"), str):
                 self.anom_search.setText(state["anom_search"])
             cal_sweeps = state.get("cal_sweeps")
@@ -2251,6 +2976,9 @@ class MainWindow(QMainWindow):
         if self._cal_worker and self._cal_worker.isRunning():
             self._cal_worker.stop()
             self._cal_worker.wait(3000)
+        if self._mask_worker and self._mask_worker.isRunning():
+            self._mask_worker.stop()
+            self._mask_worker.wait(3000)
         if self._worker and self._worker.isRunning():
             self._worker.stop()
             self._worker.wait(3000)

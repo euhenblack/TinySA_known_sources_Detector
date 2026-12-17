@@ -1,8 +1,8 @@
 {
   "window_geometry": "AdnQywADAAAAAAAA////+AAAB38AAAQCAAABDgAAAFQAAAZxAAADrwAAAAACAAAAB4AAAAAAAAAAGQAAB38AAAQC",
   "window_maximized": true,
-  "active_tab": 2,
-  "selected_band_id": "gsm-b8-dl",
+  "active_tab": 0,
+  "selected_band_id": "gsm-b8-ul",
   "h_splitter_sizes": [
     447,
     1425
@@ -11,9 +11,6 @@
     656,
     227
   ],
-  "search_text": "",
-  "band_filter": "__ALL__",
-  "status_filter": "anomalies",
   "anom_search": "",
   "cal_sweeps": 10,
   "was_scanning": false

@@ -15,8 +15,10 @@ from serial.tools import list_ports
 from config_models import (
     AppConfig,
     BandProfile,
+    HYSTERESIS_DB,
     TINYSA_IDS,
     evaluate_qc_anomalies,
+    interpolate_mask_limit,
 )
 
 
@@ -27,28 +29,70 @@ def find_tinysa_port() -> str:
     raise RuntimeError("tinySA Ultra not found on USB COM ports.")
 
 
-def send_cmd(ser: serial.Serial, cmd: str) -> None:
+def send_cmd(ser: serial.Serial, cmd: str) -> str:
     ser.write(f"{cmd}\r".encode())
-    ser.read_until(b"ch> ")
+    raw = ser.read_until(b"ch> ")
+    return raw.decode("ascii", errors="ignore")
+
+
+def detect_scanraw_offset(ser: serial.Serial) -> float:
+    """Returns scanraw dBm offset: 174.0 for tinySA Ultra (tinySA4), 128.0 for tinySA Basic."""
+    try:
+        prev_timeout = ser.timeout
+        ser.timeout = 2.0
+        resp = send_cmd(ser, "version").lower()
+        ser.timeout = prev_timeout
+        if "tinysa4" in resp or "ultra" in resp:
+            return 174.0
+        if "tinysa_" in resp or "tinysa " in resp:
+            return 128.0
+    except Exception:
+        pass
+    return 174.0
+
+
+def _read_exact(ser: serial.Serial, count: int) -> bytes:
+    """Bulk-reads an exact binary payload length without pySerial's byte-by-byte read_until overhead."""
+    buf = bytearray(count)
+    mv = memoryview(buf)
+    received = 0
+    while received < count:
+        chunk = ser.read(count - received)
+        if not chunk:
+            break
+        n = len(chunk)
+        mv[received : received + n] = chunk
+        received += n
+    return bytes(buf[:received])
 
 
 def scan_band(
-    ser: serial.Serial, start_hz: float, stop_hz: float, pts: int, rbw_khz: float
+    ser: serial.Serial,
+    start_hz: float,
+    stop_hz: float,
+    pts: int,
+    rbw_khz: float,
+    offset_db: float = 174.0,
+    send_rbw: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    send_cmd(ser, f"rbw {int(max(1, round(rbw_khz)))}")
+    if send_rbw:
+        send_cmd(ser, f"rbw {int(max(1, round(rbw_khz)))}")
     ser.timeout = max(3.0, ((stop_hz - start_hz) / 20e3) / (max(rbw_khz, 1.0) ** 2) + pts / 400.0 + 2.0)
 
     ser.write(f"scanraw {int(start_hz)} {int(stop_hz)} {int(pts)}\r".encode())
     ser.read_until(b"{")
-    raw = ser.read_until(b"}ch> ")
-
     expected_bytes = 3 * pts
-    payload = raw[:-5]
+    payload = _read_exact(ser, expected_bytes)
+    # Consume short closing trailer "}ch> " (5 bytes)
+    trailer = _read_exact(ser, 5)
+    if trailer != b"}ch> " and b"ch> " not in trailer:
+        ser.read_until(b"ch> ")
+
     if len(payload) != expected_bytes:
         raise ValueError(f"Incomplete scanraw: got {len(payload)} bytes, expected {expected_bytes}")
 
     unpacked = struct.unpack("<" + "xH" * pts, payload)
-    power_dbm = np.array(unpacked, dtype=np.float32) / 32.0 - 128.0
+    power_dbm = np.array(unpacked, dtype=np.float32) / 32.0 - float(offset_db)
     freqs_hz = np.linspace(start_hz, stop_hz, pts)
     return freqs_hz, power_dbm
 
@@ -59,8 +103,11 @@ def extract_signals(
     profile: BandProfile,
     sweep_num: int,
     noise_cfg=None,
+    mask_dict: Optional[Dict[str, Any]] = None,
+    hysteresis_state: Optional[Dict[str, bool]] = None,
+    hysteresis_db: float = HYSTERESIS_DB,
 ) -> Tuple[List[Dict[str, Any]], float]:
-    """Clusters adjacent bins above effective noise floor (adaptive, calibrated base, or manual)."""
+    """Clusters adjacent bins above effective noise floor with Background Mask & 3 dB Hysteresis."""
     pct = int(getattr(noise_cfg, "adaptive_percentile", 30)) if noise_cfg else 30
     raw_floor = float(np.percentile(power_dbm, pct))
     mode = getattr(noise_cfg, "mode", "adaptive") if noise_cfg else "adaptive"
@@ -94,6 +141,8 @@ def extract_signals(
         detections.append((start_idx, len(active) - 1))
 
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    bucket_mhz = max(0.05, (profile.stop_mhz - profile.start_mhz) / 40.0)
+    seen_buckets = set()
     results: List[Dict[str, Any]] = []
     for s, e in detections:
         bw_khz = round(max((e - s + 1) * step_hz, step_hz) / 1e3, 1)
@@ -118,7 +167,22 @@ def extract_signals(
         elif cat == "WIFI_5":
             label = "Wi-Fi 5 GHz Hardware" if bw_khz >= 10000 else "5 GHz Narrowband Emitter"
 
-        is_anomaly, severity, breach_reason = evaluate_qc_anomalies(profile, peak_dbm, bw_khz, snr_db)
+        mask_limit = interpolate_mask_limit(center_mhz, mask_dict)
+        b_key = f"{profile.id}:{int(round(center_mhz / bucket_mhz))}"
+        was_breaching = bool(hysteresis_state.get(b_key, False)) if hysteresis_state is not None else False
+        is_anomaly, severity, breach_reason = evaluate_qc_anomalies(
+            profile,
+            peak_dbm,
+            bw_khz,
+            snr_db,
+            mask_limit_dbm=mask_limit,
+            was_breaching=was_breaching,
+            hysteresis_db=hysteresis_db,
+        )
+        if hysteresis_state is not None:
+            hysteresis_state[b_key] = is_anomaly
+            if is_anomaly:
+                seen_buckets.add(b_key)
 
         results.append(
             {
@@ -137,8 +201,17 @@ def extract_signals(
                 "severity": severity,
                 "breach_reason": breach_reason,
                 "acceptable_range": profile.acceptable_summary(),
+                "hit_count": 1,
+                "last_seen": ts,
             }
         )
+
+    if hysteresis_state is not None:
+        prefix = f"{profile.id}:"
+        for k in list(hysteresis_state.keys()):
+            if k.startswith(prefix) and k not in seen_buckets:
+                hysteresis_state[k] = False
+
     return results, round(noise_floor, 1)
 
 
@@ -150,6 +223,9 @@ class TinySAScannerWorker(QThread):
     calibration_progress = pyqtSignal(str, int, int)
     calibration_finished = pyqtSignal(str, str, float, float, int)
     calibration_error = pyqtSignal(str)
+    mask_progress = pyqtSignal(str, int, int)
+    mask_finished = pyqtSignal(str, str, dict)
+    mask_error = pyqtSignal(str)
 
     def __init__(self, config: AppConfig) -> None:
         super().__init__()
@@ -158,6 +234,10 @@ class TinySAScannerWorker(QThread):
         self._sweep_num = 0
         self._cal_lock = threading.Lock()
         self._pending_cal: Optional[Tuple[str, int, int]] = None
+        self._pending_mask: Optional[Tuple[str, int]] = None
+        self._hysteresis_state: Dict[str, bool] = {}
+        self._scanraw_offset_db: float = 174.0
+        self._last_rbw_khz: Optional[int] = None
 
     def update_config(self, config: AppConfig) -> None:
         self._config = config
@@ -166,6 +246,11 @@ class TinySAScannerWorker(QThread):
         """Queues base-noise calibration to run on the already-open tinySA serial handle."""
         with self._cal_lock:
             self._pending_cal = (band_id, max(1, sweeps), max(10, min(50, percentile)))
+
+    def request_mask_recording(self, band_id: str, sweeps: int = 10) -> None:
+        """Queues 10-sweep background mask capture on the already-open tinySA serial handle."""
+        with self._cal_lock:
+            self._pending_mask = (band_id, max(3, sweeps))
 
     def stop(self) -> None:
         self._running = False
@@ -191,7 +276,17 @@ class TinySAScannerWorker(QThread):
                     return
                 if ser is None:
                     raise RuntimeError("tinySA Ultra USB port is not open.")
-                freqs, pwr = scan_band(ser, prof.start_hz, prof.stop_hz, prof.pts, prof.rbw_khz)
+                rbw_int = int(max(1, round(prof.rbw_khz)))
+                freqs, pwr = scan_band(
+                    ser,
+                    prof.start_hz,
+                    prof.stop_hz,
+                    prof.pts,
+                    prof.rbw_khz,
+                    self._scanraw_offset_db,
+                    send_rbw=(self._last_rbw_khz != rbw_int),
+                )
+                self._last_rbw_khz = rbw_int
 
                 raw_floor = float(np.percentile(pwr, pct))
                 samples.append(raw_floor)
@@ -215,6 +310,69 @@ class TinySAScannerWorker(QThread):
         except Exception as exc:
             self.calibration_error.emit(str(exc))
 
+    def _process_pending_mask(self, ser: Optional[serial.Serial]) -> None:
+        with self._cal_lock:
+            req = self._pending_mask
+            self._pending_mask = None
+        if req is None:
+            return
+
+        band_id, n_sweeps = req
+        prof = next((p for p in self._config.profiles if p.id == band_id), None)
+        if prof is None:
+            self.mask_error.emit("Selected band not found for background mask recording.")
+            return
+
+        envelope = None
+        freqs = None
+        self.status_changed.emit(f"Recording background mask on {prof.name} ({n_sweeps} sweeps)...")
+        try:
+            for idx in range(1, n_sweeps + 1):
+                if not self._running:
+                    return
+                if ser is None:
+                    raise RuntimeError("tinySA Ultra USB port is not open.")
+                rbw_int = int(max(1, round(prof.rbw_khz)))
+                freqs, pwr = scan_band(
+                    ser,
+                    prof.start_hz,
+                    prof.stop_hz,
+                    prof.pts,
+                    prof.rbw_khz,
+                    self._scanraw_offset_db,
+                    send_rbw=(self._last_rbw_khz != rbw_int),
+                )
+                self._last_rbw_khz = rbw_int
+                envelope = pwr.copy() if envelope is None else np.maximum(envelope, pwr)
+                raw_floor = float(np.percentile(pwr, 30))
+                self.trace_ready.emit(
+                    {
+                        "band_id": prof.id,
+                        "band_name": prof.name,
+                        "freqs_mhz": (freqs / 1e6).tolist(),
+                        "power_dbm": pwr.tolist(),
+                        "noise_floor_dbm": round(raw_floor, 1),
+                        "qc_max_peak_dbm": prof.qc.max_peak_dbm,
+                        "hits": [],
+                    }
+                )
+                self.mask_progress.emit(prof.name, idx, n_sweeps)
+
+            if freqs is not None and envelope is not None:
+                prev = self._config.reference_masks.get(prof.id, {})
+                margin_db = float(prev.get("margin_db", 10.0)) if isinstance(prev, dict) else 10.0
+                mask_dict = {
+                    "freqs_mhz": [round(float(x), 4) for x in (freqs / 1e6).tolist()],
+                    "mask_dbm": [round(float(x), 2) for x in envelope.tolist()],
+                    "margin_db": margin_db,
+                    "enabled": True,
+                    "sweeps": n_sweeps,
+                    "recorded_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                }
+                self.mask_finished.emit(prof.id, prof.name, mask_dict)
+        except Exception as exc:
+            self.mask_error.emit(str(exc))
+
     def run(self) -> None:
         self._running = True
         ser = None
@@ -223,14 +381,17 @@ class TinySAScannerWorker(QThread):
             self.status_changed.emit(f"Connected to tinySA on {port}")
             ser = serial.Serial(port, 115200, timeout=2)
             ser.reset_input_buffer()
+            self._scanraw_offset_db = detect_scanraw_offset(ser)
+            self._last_rbw_khz = None
             send_cmd(ser, "lna on" if self._config.lna_enabled else "lna off")
 
             while self._running:
                 self._process_pending_calibration(ser)
+                self._process_pending_mask(ser)
                 enabled_profiles = [p for p in self._config.profiles if p.enabled]
                 if not enabled_profiles:
                     self.status_changed.emit("No frequency bands enabled — waiting...")
-                    time.sleep(0.3)
+                    time.sleep(0.25)
                     continue
 
                 self._sweep_num += 1
@@ -238,35 +399,69 @@ class TinySAScannerWorker(QThread):
                     if not self._running:
                         break
                     self._process_pending_calibration(ser)
+                    self._process_pending_mask(ser)
+                    t_start = time.monotonic()
                     max_trace = None
                     freqs = None
+                    rbw_int = int(max(1, round(prof.rbw_khz)))
                     for _ in range(max(1, self._config.passes)):
                         if not self._running:
                             break
-                        freqs, pwr = scan_band(ser, prof.start_hz, prof.stop_hz, prof.pts, prof.rbw_khz)
+                        freqs, pwr = scan_band(
+                            ser,
+                            prof.start_hz,
+                            prof.stop_hz,
+                            prof.pts,
+                            prof.rbw_khz,
+                            self._scanraw_offset_db,
+                            send_rbw=(self._last_rbw_khz != rbw_int),
+                        )
+                        self._last_rbw_khz = rbw_int
                         max_trace = pwr if max_trace is None else np.maximum(max_trace, pwr)
 
                     if freqs is None or max_trace is None:
                         continue
 
+                    band_mask = self._config.reference_masks.get(prof.id)
                     hits, noise_floor = extract_signals(
-                        freqs, max_trace, prof, self._sweep_num, self._config.noise
+                        freqs,
+                        max_trace,
+                        prof,
+                        self._sweep_num,
+                        self._config.noise,
+                        mask_dict=band_mask,
+                        hysteresis_state=self._hysteresis_state,
+                        hysteresis_db=self._config.hysteresis_db,
                     )
+                    freqs_mhz_list = (freqs / 1e6).tolist()
+                    mask_limit_list = None
+                    if isinstance(band_mask, dict) and band_mask.get("enabled"):
+                        mask_limit_list = [interpolate_mask_limit(float(f), band_mask) for f in freqs_mhz_list]
+
                     self.trace_ready.emit(
                         {
                             "band_id": prof.id,
                             "band_name": prof.name,
-                            "freqs_mhz": (freqs / 1e6).tolist(),
+                            "freqs_mhz": freqs_mhz_list,
                             "power_dbm": max_trace.tolist(),
                             "noise_floor_dbm": noise_floor,
                             "qc_max_peak_dbm": prof.qc.max_peak_dbm,
+                            "mask_limit_dbm": mask_limit_list,
+                            "mask_margin_db": float(band_mask.get("margin_db", 10.0)) if isinstance(band_mask, dict) else 10.0,
                             "hits": hits,
                         }
                     )
                     if hits:
                         self.signal_batch_ready.emit(hits)
 
-                    time.sleep(max(0.15, self._config.sweep_interval_ms / 1000.0 / max(1, len(enabled_profiles))))
+                    # Elapsed-time pacing: 0 ms = full unthrottled hardware speed; >0 waits ONLY remaining interval
+                    if self._config.sweep_interval_ms > 0:
+                        target_s = (self._config.sweep_interval_ms / 1000.0) / max(1, len(enabled_profiles))
+                        remaining_s = target_s - (time.monotonic() - t_start)
+                        while remaining_s > 0.005 and self._running:
+                            step = min(0.025, remaining_s)
+                            time.sleep(step)
+                            remaining_s -= step
         except Exception as exc:
             self.error_occurred.emit(str(exc))
         finally:
@@ -312,6 +507,7 @@ class BaseNoiseCalibrationWorker(QThread):
             port = find_tinysa_port()
             ser = serial.Serial(port, 115200, timeout=2)
             ser.reset_input_buffer()
+            offset_db = detect_scanraw_offset(ser)
             send_cmd(ser, "lna on" if self._config.lna_enabled else "lna off")
 
             for idx in range(1, self._sweeps + 1):
@@ -323,6 +519,8 @@ class BaseNoiseCalibrationWorker(QThread):
                     self._profile.stop_hz,
                     self._profile.pts,
                     self._profile.rbw_khz,
+                    offset_db,
+                    send_rbw=(idx == 1),
                 )
                 raw_floor = float(np.percentile(pwr, self._percentile))
                 samples.append(raw_floor)
@@ -347,6 +545,86 @@ class BaseNoiseCalibrationWorker(QThread):
                 )
         except Exception as exc:
             self.calibration_error.emit(str(exc))
+        finally:
+            if ser is not None:
+                try:
+                    send_cmd(ser, "rbw auto")
+                    send_cmd(ser, "resume")
+                    ser.close()
+                except Exception:
+                    pass
+
+
+class MaskRecordingWorker(QThread):
+    """Standalone background QThread used to capture a 10-sweep background mask when live scan is stopped."""
+
+    trace_ready = pyqtSignal(dict)
+    mask_progress = pyqtSignal(str, int, int)
+    mask_finished = pyqtSignal(str, str, dict)
+    mask_error = pyqtSignal(str)
+
+    def __init__(self, config: AppConfig, profile: BandProfile, sweeps: int = 10) -> None:
+        super().__init__()
+        self._config = config
+        self._profile = profile
+        self._sweeps = max(3, sweeps)
+        self._running = True
+
+    def stop(self) -> None:
+        self._running = False
+
+    def run(self) -> None:
+        ser = None
+        envelope = None
+        freqs = None
+        try:
+            port = find_tinysa_port()
+            ser = serial.Serial(port, 115200, timeout=2)
+            ser.reset_input_buffer()
+            offset_db = detect_scanraw_offset(ser)
+            send_cmd(ser, "lna on" if self._config.lna_enabled else "lna off")
+
+            for idx in range(1, self._sweeps + 1):
+                if not self._running:
+                    return
+                freqs, pwr = scan_band(
+                    ser,
+                    self._profile.start_hz,
+                    self._profile.stop_hz,
+                    self._profile.pts,
+                    self._profile.rbw_khz,
+                    offset_db,
+                    send_rbw=(idx == 1),
+                )
+                envelope = pwr.copy() if envelope is None else np.maximum(envelope, pwr)
+                raw_floor = float(np.percentile(pwr, 30))
+                self.trace_ready.emit(
+                    {
+                        "band_id": self._profile.id,
+                        "band_name": self._profile.name,
+                        "freqs_mhz": (freqs / 1e6).tolist(),
+                        "power_dbm": pwr.tolist(),
+                        "noise_floor_dbm": round(raw_floor, 1),
+                        "qc_max_peak_dbm": self._profile.qc.max_peak_dbm,
+                        "hits": [],
+                    }
+                )
+                self.mask_progress.emit(self._profile.name, idx, self._sweeps)
+
+            if freqs is not None and envelope is not None:
+                prev = self._config.reference_masks.get(self._profile.id, {})
+                margin_db = float(prev.get("margin_db", 10.0)) if isinstance(prev, dict) else 10.0
+                mask_dict = {
+                    "freqs_mhz": [round(float(x), 4) for x in (freqs / 1e6).tolist()],
+                    "mask_dbm": [round(float(x), 2) for x in envelope.tolist()],
+                    "margin_db": margin_db,
+                    "enabled": True,
+                    "sweeps": self._sweeps,
+                    "recorded_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                }
+                self.mask_finished.emit(self._profile.id, self._profile.name, mask_dict)
+        except Exception as exc:
+            self.mask_error.emit(str(exc))
         finally:
             if ser is not None:
                 try:

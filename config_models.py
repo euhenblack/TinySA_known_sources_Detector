@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass, field
 import json
 from pathlib import Path
 import re
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 TINYSA_IDS = [
     (0x1781, 0x0A44),  # tinySA Ultra (FW >= V1.4273)
@@ -95,10 +95,16 @@ class NoiseConfig:
 
 @dataclass
 class AppConfig:
-    language: str = "uk"  # "uk" | "en"
-    passes: int = 3
+    config_schema_version: int = 2
+    language: str = "en"  # "uk" | "en"
+    passes: int = 1
     lna_enabled: bool = True
-    sweep_interval_ms: int = 1400
+    sweep_interval_ms: int = 0
+    peak_hold_enabled: bool = True
+    y_axis_mode: str = "fixed"  # "fixed" | "adaptive"
+    debounce_sec: float = 8.0
+    hysteresis_db: float = 3.0
+    reference_masks: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     csv: AsyncCsvConfig = field(default_factory=AsyncCsvConfig)
     noise: NoiseConfig = field(default_factory=NoiseConfig)
     profiles: List[BandProfile] = field(default_factory=lambda: default_profiles())
@@ -109,7 +115,7 @@ def default_profiles() -> List[BandProfile]:
     BandProfile(
         id="vhf-air",
         name="VHF Air/Radio (110-137)",
-        enabled=True,
+        enabled=False,
         start_mhz=110,
         stop_mhz=137,
         pts=900,
@@ -127,7 +133,7 @@ def default_profiles() -> List[BandProfile]:
     BandProfile(
         id="vhf-radio",
         name="VHF Radio (137-150)",
-        enabled=True,
+        enabled=False,
         start_mhz=137,
         stop_mhz=150,
         pts=650,
@@ -145,7 +151,7 @@ def default_profiles() -> List[BandProfile]:
     BandProfile(
         id="uhf-radio",
         name="UHF Radio (430-470)",
-        enabled=True,
+        enabled=False,
         start_mhz=430,
         stop_mhz=470,
         pts=600,
@@ -163,7 +169,7 @@ def default_profiles() -> List[BandProfile]:
     BandProfile(
         id="lte-b20-ul",
         name="LTE B20 UL (Phone 800)",
-        enabled=True,
+        enabled=False,
         start_mhz=832,
         stop_mhz=862,
         pts=200,
@@ -181,7 +187,7 @@ def default_profiles() -> List[BandProfile]:
     BandProfile(
         id="gsm-b8-ul",
         name="GSM/LTE B8 UL (Phone 900)",
-        enabled=True,
+        enabled=False,
         start_mhz=880,
         stop_mhz=915,
         pts=250,
@@ -199,7 +205,7 @@ def default_profiles() -> List[BandProfile]:
     BandProfile(
         id="gsm-b8-dl",
         name="GSM/LTE B8 DL (Tower 900)",
-        enabled=True,
+        enabled=False,
         start_mhz=925,
         stop_mhz=960,
         pts=250,
@@ -235,7 +241,7 @@ def default_profiles() -> List[BandProfile]:
     BandProfile(
         id="lte-b3-dl",
         name="LTE B3 DL (Tower 1800)",
-        enabled=True,
+        enabled=False,
         start_mhz=1805,
         stop_mhz=1880,
         pts=300,
@@ -307,7 +313,7 @@ def default_profiles() -> List[BandProfile]:
     BandProfile(
         id="wifi-5",
         name="Wi-Fi 5 GHz (Low-Mid)",
-        enabled=True,
+        enabled=False,
         start_mhz=5150,
         stop_mhz=5850,
         pts=450,
@@ -375,24 +381,65 @@ def validate_csv_config(cfg: AsyncCsvConfig) -> List[str]:
     return errors
 
 
-def evaluate_qc_anomalies(profile: BandProfile, peak_dbm: float, bw_khz: float, snr_db: float) -> Tuple[bool, str, str]:
-    """Returns (is_anomaly, severity, breach_reason)."""
+HYSTERESIS_DB = 3.0
+
+
+def interpolate_mask_limit(freq_mhz: float, mask_dict: Optional[Dict[str, Any]]) -> Optional[float]:
+    """Interpolates per-frequency background mask threshold (envelope + margin dB)."""
+    if not mask_dict or not mask_dict.get("enabled"):
+        return None
+    freqs = mask_dict.get("freqs_mhz")
+    vals = mask_dict.get("mask_dbm")
+    if not freqs or not vals or len(freqs) < 2 or len(freqs) != len(vals):
+        return None
+    margin = float(mask_dict.get("margin_db", 10.0))
+    f0, f1 = float(freqs[0]), float(freqs[-1])
+    if freq_mhz <= f0:
+        return float(vals[0]) + margin
+    if freq_mhz >= f1:
+        return float(vals[-1]) + margin
+    span = max(1e-6, f1 - f0)
+    pos = ((freq_mhz - f0) / span) * (len(freqs) - 1)
+    i0 = max(0, min(len(freqs) - 2, int(pos)))
+    frac = pos - i0
+    base_val = float(vals[i0]) + (float(vals[i0 + 1]) - float(vals[i0])) * frac
+    return base_val + margin
+
+
+def evaluate_qc_anomalies(
+    profile: BandProfile,
+    peak_dbm: float,
+    bw_khz: float,
+    snr_db: float,
+    mask_limit_dbm: Optional[float] = None,
+    was_breaching: bool = False,
+    hysteresis_db: float = HYSTERESIS_DB,
+) -> Tuple[bool, str, str]:
+    """Returns (is_anomaly, severity, breach_reason) with 3 dB hysteresis & optional background mask."""
     reasons: List[str] = []
     qc = profile.qc
-    if peak_dbm > qc.max_peak_dbm:
-        reasons.append(f"Peak {peak_dbm:.1f} dBm > Max {qc.max_peak_dbm:.1f} dBm")
+    eff_limit = mask_limit_dbm if mask_limit_dbm is not None else qc.max_peak_dbm
+    trigger_limit = (eff_limit - hysteresis_db) if was_breaching else eff_limit
+
+    if peak_dbm > trigger_limit:
+        if mask_limit_dbm is not None:
+            reasons.append(f"Peak {peak_dbm:.1f} dBm > Mask {mask_limit_dbm:.1f} dBm")
+        else:
+            reasons.append(f"Peak {peak_dbm:.1f} dBm > Max {qc.max_peak_dbm:.1f} dBm")
     elif peak_dbm < qc.min_peak_dbm:
         reasons.append(f"Peak {peak_dbm:.1f} dBm < Min {qc.min_peak_dbm:.1f} dBm")
-    if bw_khz > qc.max_bw_khz:
-        reasons.append(f"BW {bw_khz:.1f} kHz > Max {qc.max_bw_khz:.1f} kHz")
-    elif bw_khz < qc.min_bw_khz:
-        reasons.append(f"BW {bw_khz:.1f} kHz < Min {qc.min_bw_khz:.1f} kHz")
-    if snr_db > qc.max_snr_db:
-        reasons.append(f"SNR +{snr_db:.1f} dB > Max +{qc.max_snr_db:.1f} dB")
+
+    if mask_limit_dbm is None:
+        if bw_khz > qc.max_bw_khz:
+            reasons.append(f"BW {bw_khz:.1f} kHz > Max {qc.max_bw_khz:.1f} kHz")
+        elif bw_khz < qc.min_bw_khz:
+            reasons.append(f"BW {bw_khz:.1f} kHz < Min {qc.min_bw_khz:.1f} kHz")
+        if snr_db > qc.max_snr_db:
+            reasons.append(f"SNR +{snr_db:.1f} dB > Max +{qc.max_snr_db:.1f} dB")
 
     if not reasons:
         return False, "Nominal", ""
-    severity = "Critical" if (len(reasons) > 1 or peak_dbm > qc.max_peak_dbm + 8.0) else "High"
+    severity = "Critical" if (len(reasons) > 1 or peak_dbm > eff_limit + 8.0) else "High"
     return True, severity, " | ".join(reasons)
 
 
@@ -411,14 +458,33 @@ def load_config(path: Path) -> AppConfig:
         )
         for p in raw.get("profiles", [])
     ]
-    lang = str(raw.get("language", "uk"))
+    lang = str(raw.get("language", "en"))
     if lang not in ("uk", "en"):
         lang = "uk"
+    masks = raw.get("reference_masks", {})
+    if not isinstance(masks, dict):
+        masks = {}
+    y_mode = str(raw.get("y_axis_mode", "fixed"))
+    if y_mode not in ("fixed", "adaptive"):
+        y_mode = "fixed"
+    schema_ver = int(raw.get("config_schema_version", 1))
+    loaded_passes = int(raw.get("passes", 1))
+    loaded_interval = int(raw.get("sweep_interval_ms", 0))
+    # One-time migration from legacy v1 hardcoded defaults (3 passes + 1400 ms post-sweep sleep)
+    if schema_ver < 2 and loaded_passes == 3 and loaded_interval == 1400:
+        loaded_passes = 1
+        loaded_interval = 0
     return AppConfig(
+        config_schema_version=2,
         language=lang,
-        passes=int(raw.get("passes", 3)),
+        passes=max(1, min(10, loaded_passes)),
         lna_enabled=bool(raw.get("lna_enabled", True)),
-        sweep_interval_ms=int(raw.get("sweep_interval_ms", 1400)),
+        sweep_interval_ms=max(0, min(30000, loaded_interval)),
+        peak_hold_enabled=bool(raw.get("peak_hold_enabled", True)),
+        y_axis_mode=y_mode,
+        debounce_sec=float(raw.get("debounce_sec", 8.0)),
+        hysteresis_db=float(raw.get("hysteresis_db", 3.0)),
+        reference_masks=masks,
         csv=AsyncCsvConfig(**raw.get("csv", {})),
         noise=NoiseConfig(**raw.get("noise", {})),
         profiles=profiles or default_profiles(),
